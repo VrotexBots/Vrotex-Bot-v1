@@ -611,6 +611,37 @@ class MarketScanner:
             stamp = stamp.replace(tzinfo=timezone.utc)
         return stamp.astimezone(timezone.utc)
 
+    def _orb_stage_message(self, session, symbol):
+        """Plain-language ORB stage, including stages not yet reached."""
+        key = (str(session).upper(), str(symbol).upper())
+
+        if not isinstance(self.orb_strategy_engine.get_opening_range(session, symbol), dict):
+            return "OPENING RANGE NOT CAPTURED YET"
+
+        breakout = self.orb_strategy_engine.get_breakout(session, symbol)
+        if not isinstance(breakout, dict):
+            return "BREAKOUT NOT CONFIRMED YET - waiting for M1 candle close beyond opening range"
+
+        direction = str(breakout.get("direction", "")).upper()
+        candidate = self.orb_strategy_engine.get_entry_candidate(session, symbol, direction)
+        if not isinstance(candidate, dict):
+            return "RETEST NOT CONFIRMED YET - waiting for M1 retest of broken range boundary"
+
+        execution_state = self._orb_execution_states.get(key)
+        if isinstance(execution_state, dict):
+            state = str(execution_state.get("status", "")).upper()
+            if state == "CONFIRMED":
+                return "POSITION CONFIRMED BY BROKER"
+            if state == "PENDING":
+                return "ORDER SUBMITTED - waiting for broker position confirmation"
+            if state == "FAILED":
+                return "ORDER FAILED - see execution log for reason"
+
+        if not isinstance(self._orb_authorizations.get(key), dict):
+            return "RETEST CONFIRMED - ORDER NOT SUBMITTED YET (awaiting central ORB authorization)"
+
+        return "RETEST CONFIRMED - ORDER NOT SUBMITTED YET (awaiting shared risk and execution checks)"
+
     def _log_orb_once(self, key, event, message, *args):
         log_key = (key, event)
         if log_key in self._orb_logged_events:
@@ -2799,6 +2830,15 @@ class MarketScanner:
                             market_data["orb_analysis"]["execution"][orb_session] = {
                                 "status": "ERROR", "error": str(orb_exc),
                             }
+            try:
+                stage_parts = []
+                for orb_session in ("ASIAN", "LONDON", "NEW_YORK"):
+                    stage_parts.append(
+                        "%s: %s" % (orb_session, self._orb_stage_message(orb_session, symbol))
+                    )
+                logger.info("%s | ORB STATUS | %s", symbol, " | ".join(stage_parts))
+            except Exception:
+                logger.debug("ORB status logging failed | %s", symbol, exc_info=True)
             market_data["orb_analysis"]["status"] = "CHECKED"
 
             # Run both strategies before preparing SMC evidence.
