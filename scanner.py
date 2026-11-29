@@ -30,6 +30,8 @@ import threading
 import time
 import math
 import re
+import json
+import os
 
 # ORB must use the approved independent range-break/retest engine.
 # Do not silently fall back to legacy CHoCH/BOS/OB/FVG-gated ORB logic.
@@ -84,7 +86,7 @@ class MarketScanner:
         self._orb_logged_events = set()
         # One successful/submitted ORB trade is allowed per session opening,
         # shared across all enabled instruments (not one per symbol).
-        self._orb_session_trade_locks = {}
+        self._orb_session_trade_locks = self._load_orb_session_locks()
         
         self.fundamental_analysis_engine = (
             fundamental_analysis_engine
@@ -467,13 +469,7 @@ class MarketScanner:
         from datetime import datetime
 
         def stamp(candle):
-            value = candle.get("time", candle.get("timestamp"))
-            if isinstance(value, str):
-                try:
-                    value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except ValueError:
-                    return None
-            return value if isinstance(value, datetime) and value.tzinfo else None
+            return MarketScanner._orb_candle_time(candle.get("time", candle.get("timestamp")))
 
         direction = str(breakout.get("direction", "")).upper()
         breakout_time = breakout.get("detected_at")
@@ -542,6 +538,78 @@ class MarketScanner:
         else:
             return None
         return {"stop_loss": stop, "take_profit": target}
+
+    @staticmethod
+    def _orb_lock_file():
+        return os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "data",
+            "vrotex_orb_session_locks.json",
+        )
+
+    def _load_orb_session_locks(self):
+        """Restore today's ORB session locks. A corrupt file raises, so
+        startup fails visibly instead of silently allowing a second trade."""
+        path = self._orb_lock_file()
+        if not os.path.exists(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise RuntimeError("ORB session lock file has an invalid structure.")
+        return {
+            str(key).upper(): value
+            for key, value in data.items()
+            if isinstance(value, dict)
+        }
+
+    def _save_orb_session_locks(self):
+        path = self._orb_lock_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp_path = path + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(self._orb_session_trade_locks, handle, default=str)
+        os.replace(temp_path, path)
+
+    @staticmethod
+    def _orb_candle_time(value):
+        """Parse a broker candle time into timezone-aware UTC, or None.
+
+        Accepts datetimes, ISO-8601 strings, and Unix seconds or milliseconds.
+        Naive values are treated as UTC, matching the market-data module.
+        Unparseable values return None instead of being silently dropped
+        without any log.
+        """
+        try:
+            if isinstance(value, datetime):
+                stamp = value
+            elif isinstance(value, bool):
+                return None
+            elif isinstance(value, (int, float)):
+                number = float(value)
+                if abs(number) >= 100_000_000_000:
+                    number /= 1000.0
+                stamp = datetime.fromtimestamp(number, tz=timezone.utc)
+            elif isinstance(value, str):
+                raw = value.strip()
+                if not raw:
+                    return None
+                try:
+                    number = float(raw)
+                except ValueError:
+                    stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                else:
+                    if abs(number) >= 100_000_000_000:
+                        number /= 1000.0
+                    stamp = datetime.fromtimestamp(number, tz=timezone.utc)
+            else:
+                return None
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(timezone.utc)
 
     def _log_orb_once(self, key, event, message, *args):
         log_key = (key, event)
@@ -705,6 +773,7 @@ class MarketScanner:
                 "opening_id": opening_id, "symbol": str(symbol).upper(),
                 "request_id": result.get("request_id"), "status": "CONFIRMED",
             }
+            self._save_orb_session_locks()
             verification = self._dict(result.get("verification"))
             logger.info(
                 "%s | ORB POSITION CONFIRMED | Session=%s | Position ID=%s",
@@ -719,6 +788,7 @@ class MarketScanner:
                 "opening_id": opening_id, "symbol": str(symbol).upper(),
                 "request_id": result.get("request_id"), "status": "PENDING",
             }
+            self._save_orb_session_locks()
             logger.warning(
                 "%s | ORB POSITION AWAITING EXNESS CONFIRMATION | Session=%s",
                 symbol, session,
@@ -2600,13 +2670,8 @@ class MarketScanner:
                     for raw in m5_candles:
                         if not isinstance(raw, dict):
                             continue
-                        stamp = raw.get("time", raw.get("timestamp"))
-                        if isinstance(stamp, str):
-                            try:
-                                stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                            except ValueError:
-                                continue
-                        if isinstance(stamp, datetime) and stamp.tzinfo is not None and stamp == opening_time:
+                        stamp = self._orb_candle_time(raw.get("time", raw.get("timestamp")))
+                        if isinstance(stamp, datetime) and stamp == opening_time:
                             opening_candle = {**raw, "timestamp": stamp}
                             break
                     if opening_candle is None:
@@ -2632,13 +2697,8 @@ class MarketScanner:
             # candle [-1] is never used for breakout or retest confirmation.
             if len(m1_candles) >= 2:
                 raw_m1 = m1_candles[-2]
-                stamp = raw_m1.get("time", raw_m1.get("timestamp")) if isinstance(raw_m1, dict) else None
-                if isinstance(stamp, str):
-                    try:
-                        stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                    except ValueError:
-                        stamp = None
-                if isinstance(stamp, datetime) and stamp.tzinfo is not None and isinstance(raw_m1, dict):
+                stamp = self._orb_candle_time(raw_m1.get("time", raw_m1.get("timestamp"))) if isinstance(raw_m1, dict) else None
+                if isinstance(stamp, datetime) and isinstance(raw_m1, dict):
                     completed_m1 = {**raw_m1, "timestamp": stamp}
                     for orb_session in ("ASIAN", "LONDON", "NEW_YORK"):
                         try:
