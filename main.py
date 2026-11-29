@@ -278,7 +278,10 @@ class VrotexBot:
             manager_started = await self.start_trade_manager()
 
             # ONE-TIME AUTOMATIC EXNESS DEMO EXECUTION
-            if manager_started:
+            # DISABLED: the automatic demo order has no stop-loss/take-profit
+            # and its demo-account guard never blocks. Re-enable only after
+            # it is rewritten to pass the same checks as normal execution.
+            if False and manager_started:
                 try:
                     from execution_manager import execution_manager
 
