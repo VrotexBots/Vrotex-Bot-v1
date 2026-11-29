@@ -377,10 +377,11 @@ class ExnessOrderExecutor:
                     "direction": direction,
                     "entry_price": setup.get("entry_price"),
                     "stop_loss": setup.get("stop_loss_price"),
+                    "take_profit": setup.get("take_profit_price"),
                 }
                 risk_result = orb_shared_risk_gate.evaluate_authorized_candidate(
                     authorization,
-                    snapshot=snapshot,
+                    equity=equity,
                     instrument_conditions=conditions,
                     account_currency=account_currency,
                     quote_to_account_rate=conversion_rate,
