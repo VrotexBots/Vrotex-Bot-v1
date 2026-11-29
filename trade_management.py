@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from decimal import Decimal, InvalidOperation
 
+from config import settings
 from logging_config import get_logger
 from exness_connection import exness_connection
 
@@ -363,6 +364,39 @@ class TradeManager:
             "source": row["source"],
             "created": abs(float(row["captured_at"]) - stamp) < 0.001,
         }
+
+    def _record_demo_fallback_baseline(self, equity):
+        """Record the first equity seen today as the daily starting balance.
+        Only the first reading each day is saved; later readings are ignored.
+        """
+        amount = self._decimal(equity)
+        if amount is None or amount <= 0:
+            return False
+
+        stamp = time.time()
+        trading_day = self._johannesburg_day(stamp).isoformat()
+
+        with self._database() as db:
+            existing = db.execute("""
+                SELECT 1 FROM vrotex_daily_risk_state
+                WHERE trading_day = ?
+            """, (trading_day,)).fetchone()
+
+            if existing is not None:
+                return False
+
+            db.execute("""
+                INSERT OR IGNORE INTO vrotex_daily_risk_state (
+                    trading_day, start_of_day_equity, captured_at, source
+                ) VALUES (?, ?, ?, ?)
+            """, (trading_day, str(amount), stamp, "DEMO_FALLBACK_FIRST_SEEN"))
+
+        logger.warning(
+            "DEMO fallback day-start equity recorded | day=%s | equity=%s",
+            trading_day,
+            amount,
+        )
+        return True
 
     def build_risk_snapshot(
         self,
@@ -884,9 +918,7 @@ class TradeManager:
                     if equity_value is not None:
                         break
                 if equity_value is not None:
-                    self.record_day_start_equity(equity_value)
-            except ValueError:
-                pass
+                    self._record_demo_fallback_baseline(equity_value)
             except Exception:
                 logger.exception("Day-start equity capture failed")
 
