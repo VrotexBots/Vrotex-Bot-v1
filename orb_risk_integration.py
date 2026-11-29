@@ -1,4 +1,4 @@
-"""Vrotex Bot V1 - ORB risk gate and broker-based volume sizing.
+"""Vrotex Bot V1 - ORB shared risk gate and broker-based volume sizing.
 
 This module is deliberately a gate only: it does not create signals, alter
 ORB rules, submit orders, or depend on SMC/ProTrend/CounterTrend evidence.
@@ -11,7 +11,7 @@ from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
-from risk_manager import risk_manager as shared_risk_manager, RiskManager
+from risk_manager import RiskManager, risk_manager as shared_risk_manager
 from orb_position_sizer import (
     ORBPositionSizingError, calculate_orb_position_size,
 )
@@ -40,33 +40,27 @@ class ORBSharedRiskGate:
         return result
 
     @staticmethod
-    def _positive_decimal(value: Any, name: str) -> Decimal:
-        try:
-            result = Decimal(str(value))
-        except (InvalidOperation, TypeError, ValueError):
-            raise ORBRiskIntegrationError(f"{name} is missing or invalid.")
-        if not result.is_finite() or result <= 0:
-            raise ORBRiskIntegrationError(
-                f"{name} must be finite and greater than zero."
-            )
-        return result
+    def _snapshot_dict(snapshot: RiskSnapshot) -> dict:
+        if not isinstance(snapshot, RiskSnapshot):
+            raise ORBRiskIntegrationError("A complete risk_management.RiskSnapshot is required.")
+        return asdict(snapshot)
 
     def evaluate_authorized_candidate(
         self,
         authorization: dict,
         *,
         equity: Any,
-        account_currency: str,
         instrument_conditions: dict,
+        account_currency: str,
         quote_to_account_rate: Any = None,
         spread: Any = None,
         maximum_spread: Any = None,
         spread_valid: Optional[bool] = None,
     ) -> dict:
-        """Approve risk and size an ORB candidate. Fails closed on any gap."""
+        """Approve risk through RiskManager.check_orb_trade, then size the
+        position from verified Exness conditions. Fails closed on any gap."""
         if not isinstance(authorization, dict):
-            return self._reject("", "INVALID_AUTHORIZATION_PAYLOAD")
-
+            raise ORBRiskIntegrationError("authorization must be a dictionary.")
         symbol = str(authorization.get("symbol", "")).strip().upper()
         if (str(authorization.get("strategy", "")).strip().upper() != "ORB"
                 or authorization.get("strategy_authorized") is not True):
@@ -74,8 +68,13 @@ class ORBSharedRiskGate:
         if symbol not in self.APPROVED_SYMBOLS:
             return self._reject(symbol, "INSTRUMENT_NOT_APPROVED_FOR_V1")
 
+        # Normalize with the risk manager's alias table (LONG/SHORT/BULL/BEAR).
+        direction = RiskManager._direction(authorization.get("direction"))
+        if direction is None:
+            return self._reject(symbol, "INVALID_ORB_DIRECTION")
+
         # Shared risk approval: daily, consecutive-loss and lock limits,
-        # per-instrument duplicate guard, stop/target validity, spread,
+        # per-instrument duplicate guard, stop/target validity, spread and
         # reward-to-risk. Risk is always the manager's configured value.
         risk_authorization = dict(authorization)
         risk_authorization["risk_percent"] = self.risk_manager.max_risk_percent
@@ -92,15 +91,9 @@ class ORBSharedRiskGate:
                 risk_result=risk_result,
             )
 
-        # Normalize direction with the risk manager's alias table, so
-        # LONG/SHORT/BULL/BEAR map to BUY/SELL before sizing.
-        direction = RiskManager._direction(authorization.get("direction"))
-        if direction is None:
-            return self._reject(symbol, "INVALID_ORB_DIRECTION", risk_result=risk_result)
-
         # Broker-verified volume sizing at the manager's configured risk.
         try:
-            equity_value = self._positive_decimal(equity, "equity")
+            equity_value = self._decimal(equity, "equity")
             sized = calculate_orb_position_size(
                 symbol=symbol,
                 direction=direction,
@@ -119,22 +112,23 @@ class ORBSharedRiskGate:
                 risk_result=risk_result,
             )
 
-        actual_risk = sized.volume_lots * sized.loss_per_lot_at_stop
+        actual_risk_amount = sized.volume_lots * sized.loss_per_lot_at_stop
         return {
             "success": True,
             "strategy": "ORB",
             "symbol": symbol,
             "direction": direction,
             "risk_approved": True,
-            # Final execution authorization is assigned only by the caller.
+            # Final execution authorization is assigned only by the caller
+            # after assembling this result with strategy authorization.
             "execution_authorized": False,
             "position_size_required": False,
             "entry_price": float(sized.entry_price),
             "stop_loss": float(sized.stop_loss),
             "volume_lots": float(sized.volume_lots),
             "risk_percent": float(self.risk_manager.max_risk_percent),
-            "risk_amount": float(actual_risk),
-            "actual_risk_percent": float(actual_risk / sized.equity * Decimal("100")),
+            "risk_amount": float(actual_risk_amount),
+            "actual_risk_percent": float(actual_risk_amount / sized.equity * Decimal("100")),
             "loss_per_lot_at_stop": float(sized.loss_per_lot_at_stop),
             "stop_distance": float(sized.stop_distance),
             "position_sizing": {
@@ -163,4 +157,24 @@ class ORBSharedRiskGate:
         if (self.risk_manager.max_open_trades is not None
                 and snapshot.open_trade_count >= self.risk_manager.max_open_trades):
             return False, "BLOCKED: configured simultaneous open-trade limit reached."
-        reserved = {item.strip().upper() for
+        reserved = {item.strip().upper() for item in
+                    (*snapshot.active_instruments, *snapshot.pending_instruments)}
+        if symbol in reserved:
+            return False, f"BLOCKED: {symbol} already has an open position or pending entry order."
+        return True, "APPROVED: ORB shared risk limits passed."
+
+    @staticmethod
+    def _reject(symbol: str, reason: str, **details: Any) -> dict:
+        return {
+            "success": False,
+            "strategy": "ORB",
+            "symbol": symbol,
+            "risk_approved": False,
+            "execution_authorized": False,
+            "position_size_required": True,
+            "reason": reason,
+            **details,
+        }
+
+
+orb_shared_risk_gate = ORBSharedRiskGate()
