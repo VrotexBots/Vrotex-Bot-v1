@@ -300,6 +300,18 @@ class ExnessOrderExecutor:
                 )
 
                 symbol = self._normalise_symbol(setup.get("symbol", setup.get("instrument")))
+
+                # Restart-safe state: the persistent broker-based snapshot is
+                # mirrored into the shared risk manager's live counters, and an
+                # instrument already active or pending is blocked.
+                if symbol in set(snapshot["active_instruments"]) | set(snapshot["pending_instruments"]):
+                    return False, "ORB execution blocked: instrument already active or pending"
+                from risk_manager import risk_manager as shared_risk_manager
+                with shared_risk_manager._lock:
+                    shared_risk_manager.daily_trades = int(snapshot["trades_taken_today"])
+                    shared_risk_manager.consecutive_losses = int(snapshot["consecutive_losses_today"])
+                    shared_risk_manager.daily_pnl_percent = -float(snapshot["daily_loss_percent"])
+
                 conditions = await self.connection.get_instrument_conditions(symbol)
                 quote_currency = str(conditions.get("quote_currency", "")).strip().upper()
                 if len(quote_currency) != 3:
