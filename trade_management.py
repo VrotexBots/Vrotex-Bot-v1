@@ -376,7 +376,7 @@ class TradeManager:
         Fails closed when the true midnight equity baseline is unavailable.
         `pending_instruments` must come from the live executor/order state.
         """
-        from risk_management import RiskSnapshot
+        # RiskSnapshot does not exist in this project; a plain dict is returned.
 
         equity = self._decimal(current_equity)
         if equity is None or equity <= 0:
@@ -462,18 +462,18 @@ class TradeManager:
             if isinstance(symbol, str) and symbol.strip()
         }))
 
-        return RiskSnapshot(
-            equity=float(equity),
-            start_of_day_equity=start_equity,
-            daily_loss_percent=daily_loss_percent,
-            daily_losses_today=daily_losses,
-            open_trade_count=len(active_rows),
-            trades_taken_today=trades_taken,
-            trading_day=day,
-            active_instruments=active_symbols,
-            pending_instruments=pending_symbols,
-            consecutive_losses_today=consecutive_losses,
-        )
+        return {
+            "equity": float(equity),
+            "start_of_day_equity": start_equity,
+            "daily_loss_percent": daily_loss_percent,
+            "daily_losses_today": daily_losses,
+            "open_trade_count": len(active_rows),
+            "trades_taken_today": trades_taken,
+            "trading_day": day,
+            "active_instruments": active_symbols,
+            "pending_instruments": pending_symbols,
+            "consecutive_losses_today": consecutive_losses,
+        }
 
     # ==========================================================
     # HELPERS
@@ -869,6 +869,26 @@ class TradeManager:
                 }
 
             self.last_snapshot = snapshot
+
+            # Capture the day-start equity from broker data. The method only
+            # accepts captures within five minutes of Johannesburg midnight;
+            # outside that window the baseline stays missing and ORB trading
+            # remains blocked for the day.
+            try:
+                equity_value = None
+                for item in self._walk_dicts(snapshot):
+                    equity_value = self._extract(
+                        item,
+                        ("equity", "account_equity", "current_equity"),
+                    )
+                    if equity_value is not None:
+                        break
+                if equity_value is not None:
+                    self.record_day_start_equity(equity_value)
+            except ValueError:
+                pass
+            except Exception:
+                logger.exception("Day-start equity capture failed")
 
             broker_positions = self._extract_positions(
                 snapshot
