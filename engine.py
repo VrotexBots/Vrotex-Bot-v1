@@ -743,7 +743,7 @@ class TradingEngine:
 
             try:
 
-                await scanner.stop()
+                scanner.stop()
 
             except Exception:
 
