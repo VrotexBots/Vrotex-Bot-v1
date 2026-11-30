@@ -65,6 +65,9 @@ class MarketScanner:
 
     # Each session gets one trade chance, within the first hour after opening.
     ORB_WINDOW_MINUTES = 60
+
+    # ORB target must be at least this many times the stop distance (1:3).
+    ORB_MIN_REWARD_RISK = 3.0
     SCAN_INTERVAL = 30
 
     def __init__(
@@ -533,12 +536,26 @@ class MarketScanner:
 
         if direction == "BULLISH":
             stop = min(r["low"] for r in post) - spread
-            target = min(pivots)
+            if not (stop < entry):
+                return None
+            # Skip liquidity closer than 1:3; take the nearest one at or beyond it.
+            minimum_distance = (entry - stop) * MarketScanner.ORB_MIN_REWARD_RISK
+            qualified = [p for p in pivots if p - entry >= minimum_distance]
+            if not qualified:
+                return None
+            target = min(qualified)
             if not (stop < entry < target):
                 return None
         elif direction == "BEARISH":
             stop = max(r["high"] for r in post) + spread
-            target = max(pivots)
+            if not (entry < stop):
+                return None
+            # Skip liquidity closer than 1:3; take the nearest one at or beyond it.
+            minimum_distance = (stop - entry) * MarketScanner.ORB_MIN_REWARD_RISK
+            qualified = [p for p in pivots if entry - p >= minimum_distance]
+            if not qualified:
+                return None
+            target = max(qualified)
             if not (target < entry < stop):
                 return None
         else:
@@ -2846,27 +2863,7 @@ class MarketScanner:
                                             self._dict(breakout_result.get("breakout")).get("direction")
                                             or ("BULLISH" if bullish else "BEARISH")
                                         )
-                                        logger.info(
-                                            "%s | ORB BREAKOUT DETECTED | Session=%s | Direction=%s | Close=%s",
-                                            symbol, orb_session, direction, close,
-                                        )
                                         self._log_orb_once(
-                                            (orb_session, symbol), "WAITING_RETEST",
-                                            "%s | ORB WAITING FOR RETEST | Session=%s | Boundary=%s",
-                                            symbol, orb_session, range_high if direction == "BULLISH" else range_low,
-                                        )
-                                        market_data["orb_analysis"]["confirmations"][orb_session] = {
-                                            "confirmed": True,
-                                            "method": "M1_BODY_CLOSE_BEYOND_M5_OPENING_RANGE",
-                                            "direction": direction,
-                                            "timestamp": stamp.isoformat(),
-                                        }
-                                else:
-                                    market_data["orb_analysis"]["breakouts"][orb_session] = {
-                                        "detected": False, "status": "WAITING_FOR_M1_BODY_CLOSE",
-                                        "reason": "WICK_ONLY_IS_A_SWEEP_NOT_A_BREAKOUT",
-                                    }
-                                    self._log_orb_once(
                                         (orb_session, symbol), "WAITING_BREAKOUT",
                                         "%s | ORB WAITING FOR BREAKOUT | Session=%s | ORH=%s | ORL=%s",
                                         symbol, orb_session, range_high, range_low,
