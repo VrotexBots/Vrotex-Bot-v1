@@ -37,7 +37,9 @@ import os
 # Do not silently fall back to legacy CHoCH/BOS/OB/FVG-gated ORB logic.
 from orb_strategy_engine_authorized import ORBStrategyEngine
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from config import settings
 
 logger = logging.getLogger("vrotex.market_scanner")
 
@@ -60,6 +62,9 @@ class MarketScanner:
     )
 
     CANDLE_COUNT = 1000
+
+    # Each session gets one trade chance, within the first hour after opening.
+    ORB_WINDOW_MINUTES = 60
     SCAN_INTERVAL = 30
 
     def __init__(
@@ -87,6 +92,7 @@ class MarketScanner:
         # One successful/submitted ORB trade is allowed per session opening,
         # shared across all enabled instruments (not one per symbol).
         self._orb_session_trade_locks = self._load_orb_session_locks()
+        self._orb_saved_breakouts = self._load_orb_breakouts()
         
         self.fundamental_analysis_engine = (
             fundamental_analysis_engine
@@ -615,6 +621,13 @@ class MarketScanner:
         """Plain-language ORB stage, including stages not yet reached."""
         key = (str(session).upper(), str(symbol).upper())
 
+        execution_state = self._orb_execution_states.get(key)
+        if not isinstance(execution_state, dict):
+            window = self.orb_strategy_engine.get_session_status(session)
+            window_open = window.get("opening_time") if isinstance(window, dict) else None
+            if isinstance(window_open, datetime) and datetime.now(timezone.utc) > window_open + timedelta(minutes=self.ORB_WINDOW_MINUTES):
+                return "SESSION WINDOW EXPIRED - no trade this session"
+
         if not isinstance(self.orb_strategy_engine.get_opening_range(session, symbol), dict):
             return "OPENING RANGE NOT CAPTURED YET"
 
@@ -641,6 +654,76 @@ class MarketScanner:
             return "RETEST CONFIRMED - ORDER NOT SUBMITTED YET (awaiting central ORB authorization)"
 
         return "RETEST CONFIRMED - ORDER NOT SUBMITTED YET (awaiting shared risk and execution checks)"
+
+    @staticmethod
+    def _orb_breakout_file():
+        return os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "data",
+            "vrotex_orb_breakouts.json",
+        )
+
+    def _load_orb_breakouts(self):
+        path = self._orb_breakout_file()
+        if not os.path.exists(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise RuntimeError("ORB breakout file has an invalid structure.")
+        return {
+            str(key).upper(): value
+            for key, value in data.items()
+            if isinstance(value, dict)
+        }
+
+    def _save_orb_breakouts(self):
+        path = self._orb_breakout_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp_path = path + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(self._orb_saved_breakouts, handle, default=str)
+        os.replace(temp_path, path)
+
+    def _persist_orb_breakout(self, session, symbol, range_id):
+        """Save the confirmed breakout once, tied to its opening range."""
+        breakout = self.orb_strategy_engine.get_breakout(session, symbol)
+        if not isinstance(breakout, dict):
+            return
+        slot = f"{str(session).upper()}|{str(symbol).upper()}"
+        saved = self._orb_saved_breakouts.get(slot)
+        if isinstance(saved, dict) and saved.get("opening_id") == range_id:
+            return
+        self._orb_saved_breakouts[slot] = {"opening_id": range_id, "breakout": breakout}
+        self._save_orb_breakouts()
+        logger.info("%s | ORB BREAKOUT SAVED | Session=%s", symbol, session)
+
+    def _restore_orb_breakout(self, session, symbol, range_id):
+        """After a restart, restore the saved breakout if it belongs to the
+        same opening range. The retest timer keeps its original start time."""
+        key = (str(session).upper(), str(symbol).upper())
+        if self.orb_strategy_engine.get_breakout(session, symbol) is not None:
+            return
+        saved = self._orb_saved_breakouts.get(f"{key[0]}|{key[1]}")
+        if not isinstance(saved, dict) or saved.get("opening_id") != range_id:
+            return
+        breakout = dict(saved.get("breakout") or {})
+        breakout["detected_at"] = self._orb_candle_time(breakout.get("detected_at"))
+        candle = breakout.get("breakout_candle")
+        if isinstance(candle, dict):
+            candle = dict(candle)
+            candle["timestamp"] = self._orb_candle_time(candle.get("timestamp"))
+            breakout["breakout_candle"] = candle
+        if breakout["detected_at"] is None:
+            return
+        engine = self.orb_strategy_engine
+        engine.detected_breakouts[key] = dict(breakout)
+        engine.confirmed_breakouts[key] = dict(breakout)
+        opening_range = engine.analysis_engine.opening_ranges.get(key)
+        if opening_range is not None:
+            opening_range["breakout_detected"] = True
+        engine.analysis_engine.breakout_states[key] = dict(breakout)
+        logger.info("%s | ORB BREAKOUT RESTORED AFTER RESTART | Session=%s", symbol, session)
 
     def _log_orb_once(self, key, event, message, *args):
         log_key = (key, event)
@@ -2669,6 +2752,8 @@ class MarketScanner:
                         continue
                     if opening_time.tzinfo is None or closing_time.tzinfo is None or orb_now < closing_time:
                         continue
+                    if orb_now > opening_time + timedelta(minutes=self.ORB_WINDOW_MINUTES):
+                        continue
                     existing_range = self.orb_strategy_engine.get_opening_range(orb_session, symbol)
                     if existing_range:
                         old_start = existing_range.get("start_time")
@@ -2736,6 +2821,9 @@ class MarketScanner:
                             opening_range = self.orb_strategy_engine.get_opening_range(orb_session, symbol)
                             if not isinstance(opening_range, dict):
                                 continue
+                            range_start = opening_range.get("start_time")
+                            if isinstance(range_start, datetime) and orb_now > range_start + timedelta(minutes=self.ORB_WINDOW_MINUTES):
+                                continue
                             range_high = self._number(opening_range.get("high", opening_range.get("opening_high")))
                             range_low = self._number(opening_range.get("low", opening_range.get("opening_low")))
                             if range_high is None or range_low is None or range_high <= range_low:
@@ -2785,6 +2873,9 @@ class MarketScanner:
                                     )
                                     continue
 
+                            range_id = range_start.isoformat() if isinstance(range_start, datetime) else str(range_start)
+                            self._restore_orb_breakout(orb_session, symbol, range_id)
+                            self._persist_orb_breakout(orb_session, symbol, range_id)
                             breakout = self.orb_strategy_engine.get_breakout(orb_session, symbol)
                             if not isinstance(breakout, dict):
                                 continue
