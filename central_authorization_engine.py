@@ -189,6 +189,8 @@ class CentralAuthorizationEngine:
             return reject("BEARISH_TRADE_LEVELS_INVALID")
         if str(candidate.get("target_type", "")).strip().upper() != "OPPOSING_LIQUIDITY":
             return reject("TARGET_MUST_BE_OPPOSING_LIQUIDITY")
+        if abs(target - entry) < 3.0 * abs(entry - stop):
+            return reject("ORB_MINIMUM_REWARD_RISK_1_TO_3_NOT_MET")
 
         retest = self._dict(candidate.get("retest_candle"))
         retest_high = self._number(retest.get("high"))
@@ -196,7 +198,11 @@ class CentralAuthorizationEngine:
         if retest_high is None or retest_low is None or retest_high < retest_low:
             return reject("VALID_RETEST_CANDLE_MISSING")
         boundary = zone_low
-        if retest_high < boundary or retest_low > boundary:
+        retest_tolerance = self._number(candidate.get("retest_tolerance")) or 0.0
+        if retest_tolerance < 0:
+            retest_tolerance = 0.0
+        if (retest_high < boundary - retest_tolerance
+                or retest_low > boundary + retest_tolerance):
             return reject("RETEST_CANDLE_DID_NOT_TOUCH_ORB_BOUNDARY")
 
         # If an opening range is supplied, verify its high/low and ensure the
