@@ -594,6 +594,7 @@ class ORBEntryEngine:
                 "zone_high": float(zone["high"]),
                 "zone_low": float(zone["low"]),
                 "retest_candle": data,
+                "retest_tolerance": float(tolerance),
                 "breakout_time": breakout_time,
                 "created_at": datetime.now(timezone.utc),
                 "execution_authorized": False,
