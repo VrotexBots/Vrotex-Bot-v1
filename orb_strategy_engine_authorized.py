@@ -13,7 +13,9 @@ Workflow:
 5. Generate a limit or rejection/confirmation entry candidate.
 6. Pass candidates to central authorization and shared risk systems.
 
-No separate M1 CHoCH/BOS, displacement, OB/FVG or SMC confirmation is required.
+Entry zones are order blocks and fair value gaps inside the opening range.
+The entry needs an engulfing or rejection candle inside the zone. No SMC
+or M1 CHoCH/BOS gate is used.
 
 This module does NOT execute orders or bypass
 the central Vrotex authorization and risk controls.
@@ -343,6 +345,8 @@ class ORBStrategyEngine:
         tolerance,
         stop_loss,
         liquidity_target,
+        entry_zones=None,
+        previous_candle=None,
     ):
 
         if not ORB_ENABLED:
@@ -374,11 +378,16 @@ class ORBStrategyEngine:
         result = self.entry_engine.evaluate_retest(
             breakout=breakout,
             candle=m1_candle,
-            entry_zones=breakout["entry_zones"],
+            entry_zones=(
+                entry_zones
+                if entry_zones is not None
+                else breakout["entry_zones"]
+            ),
             entry_model=entry_model,
             tolerance=tolerance,
             stop_loss=stop_loss,
             liquidity_target=liquidity_target,
+            previous_candle=previous_candle,
         )
 
         if not result.get("success"):
