@@ -6,7 +6,8 @@ File: orb_entry_engine.py
 Handles:
 1. M1 retests of the broken session opening-range boundary.
 2. Option A: Limit-entry candidates at the range boundary.
-3. Option B: Rejection-candle confirmation candidates.
+3. Option B: Engulfing or rejection-candle confirmation inside the zone
+   (OB/FVG inside the opening range, or the range boundary as fallback).
 4. Retest timeout protection.
 5. Stop-loss and opposing-liquidity target validation.
 
@@ -353,6 +354,66 @@ class ORBEntryEngine:
     # MAIN ENTRY EVALUATION
     # --------------------------------------------------------
 
+    @staticmethod
+    def _has_reaction_confirmation(
+        candle,
+        zone,
+        direction,
+        previous_candle=None,
+    ):
+        """Engulfing or rejection candle closing in the trade direction.
+
+        Engulfing: candle body fully covers the previous opposite-colour
+        candle body. Rejection: far-side wick at least twice the body.
+        Zone touch is checked separately by the caller.
+        """
+
+        if direction not in ("BULLISH", "BEARISH"):
+            return False
+
+        bullish = direction == "BULLISH"
+
+        body = abs(candle["close"] - candle["open"])
+
+        if body <= 0:
+            return False
+
+        closes_in_direction = (
+            candle["close"] > candle["open"]
+            if bullish
+            else candle["close"] < candle["open"]
+        )
+
+        if not closes_in_direction:
+            return False
+
+        if previous_candle is not None:
+
+            previous_opposite = (
+                previous_candle["close"] < previous_candle["open"]
+                if bullish
+                else previous_candle["close"] > previous_candle["open"]
+            )
+
+            prev_low = min(previous_candle["open"], previous_candle["close"])
+            prev_high = max(previous_candle["open"], previous_candle["close"])
+            cur_low = min(candle["open"], candle["close"])
+            cur_high = max(candle["open"], candle["close"])
+
+            if (
+                previous_opposite
+                and cur_low <= prev_low
+                and cur_high >= prev_high
+            ):
+                return True
+
+        if bullish:
+            far_wick = min(candle["open"], candle["close"]) - candle["low"]
+        else:
+            far_wick = candle["high"] - max(candle["open"], candle["close"])
+
+        return far_wick >= 2 * body
+
     def evaluate_retest(
         self,
         breakout,
@@ -362,6 +423,7 @@ class ORBEntryEngine:
         tolerance=0.0,
         stop_loss=None,
         liquidity_target=None,
+        previous_candle=None,
     ):
 
         if not ORB_ENABLED:
@@ -499,6 +561,13 @@ class ORBEntryEngine:
                 "reason": "ENTRY_CANDIDATE_ALREADY_CREATED",
             }
 
+        previous = None
+        if previous_candle is not None:
+            try:
+                previous = self._validate_candle(previous_candle)
+            except ValueError:
+                previous = None
+
         touched_zones = []
 
         for zone in entry_zones:
@@ -545,12 +614,11 @@ class ORBEntryEngine:
 
             else:
 
-                confirmed = (
-                    self._has_rejection_confirmation(
-                        data,
-                        zone,
-                        direction,
-                    )
+                confirmed = self._has_reaction_confirmation(
+                    data,
+                    zone,
+                    direction,
+                    previous,
                 )
 
                 if not confirmed:
