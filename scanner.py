@@ -3119,6 +3119,27 @@ class MarketScanner:
                 report["missing_categories"],
             )
 
+            # Per-pathway breakdown: pro-trend and counter-trend are logged
+            # separately and never blended into one score.
+            try:
+                pathways = self._dict(report.get("strategy_pathways"))
+                for kind in ("pro_trend", "counter_trend"):
+                    pathway = self._dict(pathways.get(kind))
+                    pscores = self._dict(pathway.get("scores"))
+                    pmissing = [c for c in self.CATEGORIES if c not in pscores]
+                    logger.info(
+                        "%s | SMC %s | Status=%s | Score=%s/%s | Scores=%s | Missing=%s",
+                        symbol,
+                        kind.upper(),
+                        pathway.get("status", "ANALYZED"),
+                        len([c for c in self.CATEGORIES if c in pscores]),
+                        len(self.CATEGORIES),
+                        {k: pscores[k] for k in pscores},
+                        pmissing,
+                    )
+            except Exception:
+                logger.debug("SMC pathway logging failed | %s", symbol, exc_info=True)
+
             logger.info(
                 "%s | Strategy availability | Pro=%s | Counter=%s",
                 symbol,
