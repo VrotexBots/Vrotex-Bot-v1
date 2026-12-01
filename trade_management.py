@@ -25,7 +25,6 @@ from zoneinfo import ZoneInfo
 
 from decimal import Decimal, InvalidOperation
 
-from config import settings
 from logging_config import get_logger
 from exness_connection import exness_connection
 
@@ -365,39 +364,6 @@ class TradeManager:
             "created": abs(float(row["captured_at"]) - stamp) < 0.001,
         }
 
-    def _record_demo_fallback_baseline(self, equity):
-        """Record the first equity seen today as the daily starting balance.
-        Only the first reading each day is saved; later readings are ignored.
-        """
-        amount = self._decimal(equity)
-        if amount is None or amount <= 0:
-            return False
-
-        stamp = time.time()
-        trading_day = self._johannesburg_day(stamp).isoformat()
-
-        with self._database() as db:
-            existing = db.execute("""
-                SELECT 1 FROM vrotex_daily_risk_state
-                WHERE trading_day = ?
-            """, (trading_day,)).fetchone()
-
-            if existing is not None:
-                return False
-
-            db.execute("""
-                INSERT OR IGNORE INTO vrotex_daily_risk_state (
-                    trading_day, start_of_day_equity, captured_at, source
-                ) VALUES (?, ?, ?, ?)
-            """, (trading_day, str(amount), stamp, "DEMO_FALLBACK_FIRST_SEEN"))
-
-        logger.warning(
-            "DEMO fallback day-start equity recorded | day=%s | equity=%s",
-            trading_day,
-            amount,
-        )
-        return True
-
     def build_risk_snapshot(
         self,
         current_equity,
@@ -410,7 +376,7 @@ class TradeManager:
         Fails closed when the true midnight equity baseline is unavailable.
         `pending_instruments` must come from the live executor/order state.
         """
-        # RiskSnapshot does not exist in this project; a plain dict is returned.
+        from risk_management import RiskSnapshot
 
         equity = self._decimal(current_equity)
         if equity is None or equity <= 0:
@@ -496,18 +462,18 @@ class TradeManager:
             if isinstance(symbol, str) and symbol.strip()
         }))
 
-        return {
-            "equity": float(equity),
-            "start_of_day_equity": start_equity,
-            "daily_loss_percent": daily_loss_percent,
-            "daily_losses_today": daily_losses,
-            "open_trade_count": len(active_rows),
-            "trades_taken_today": trades_taken,
-            "trading_day": day,
-            "active_instruments": active_symbols,
-            "pending_instruments": pending_symbols,
-            "consecutive_losses_today": consecutive_losses,
-        }
+        return RiskSnapshot(
+            equity=float(equity),
+            start_of_day_equity=start_equity,
+            daily_loss_percent=daily_loss_percent,
+            daily_losses_today=daily_losses,
+            open_trade_count=len(active_rows),
+            trades_taken_today=trades_taken,
+            trading_day=day,
+            active_instruments=active_symbols,
+            pending_instruments=pending_symbols,
+            consecutive_losses_today=consecutive_losses,
+        )
 
     # ==========================================================
     # HELPERS
@@ -846,6 +812,9 @@ class TradeManager:
             "status": "OPEN",
             "break_even_triggered": False,
             "break_even_applied": False,
+            "strategy": str(setup.get("strategy", "")).upper(),
+            "monitor_stop": None,
+            "monitor_breakeven_done": False,
             "outcome": None,
             "profit_loss": "",
             "opened_at": now,
@@ -903,24 +872,6 @@ class TradeManager:
                 }
 
             self.last_snapshot = snapshot
-
-            # Capture the day-start equity from broker data. The method only
-            # accepts captures within five minutes of Johannesburg midnight;
-            # outside that window the baseline stays missing and ORB trading
-            # remains blocked for the day.
-            try:
-                equity_value = None
-                for item in self._walk_dicts(snapshot):
-                    equity_value = self._extract(
-                        item,
-                        ("equity", "account_equity", "current_equity"),
-                    )
-                    if equity_value is not None:
-                        break
-                if equity_value is not None:
-                    self._record_demo_fallback_baseline(equity_value)
-            except Exception:
-                logger.exception("Day-start equity capture failed")
 
             broker_positions = self._extract_positions(
                 snapshot
@@ -1197,6 +1148,126 @@ class TradeManager:
             )
 
             return False
+
+    @staticmethod
+    def _candle_epoch(raw):
+        value = raw.get("time", raw.get("timestamp")) if isinstance(raw, dict) else None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, datetime):
+            return value.timestamp()
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+        return None
+
+    async def apply_orb_monitor(self, symbol, completed_m1_candles):
+        """Run the ORB trade monitor on open ORB positions for this symbol.
+
+        Break-even at 50% of target, then trailing behind confirmed M1
+        swings, only ever in the trade's favour. Exits are left to the
+        broker's stop and target orders.
+        """
+
+        from trade_monitor import TradeMonitor, MonitoredTrade
+
+        symbol = str(symbol).upper()
+        monitor = TradeMonitor()
+
+        for position_id, position in list(self.active_positions.items()):
+
+            if position.get("symbol") != symbol or position.get("strategy") != "ORB":
+                continue
+
+            entry = self._decimal(position.get("entry_price"))
+            initial = self._decimal(position.get("initial_stop_loss"))
+            target = self._decimal(position.get("take_profit"))
+            opened = position.get("opened_at")
+
+            if entry is None or initial is None or target is None:
+                continue
+            if not isinstance(opened, (int, float)):
+                continue
+
+            candles = []
+            for raw in completed_m1_candles:
+                epoch = self._candle_epoch(raw)
+                if epoch is None or epoch < float(opened):
+                    continue
+                try:
+                    candles.append({
+                        "open": float(raw["open"]),
+                        "high": float(raw["high"]),
+                        "low": float(raw["low"]),
+                        "close": float(raw["close"]),
+                    })
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+            stored_stop = position.get("monitor_stop")
+            start_stop = float(stored_stop) if stored_stop else float(initial)
+
+            side = "BUY" if str(position.get("side", "")).upper() == "BUY" else "SELL"
+            trade = MonitoredTrade(
+                symbol=symbol,
+                side=side,
+                entry=float(entry),
+                initial_stop=float(initial),
+                take_profit=float(target),
+                position_id=position_id,
+                current_stop=start_stop,
+                breakeven_done=bool(position.get("monitor_breakeven_done", False)),
+            )
+
+            result = monitor.evaluate(trade, candles)
+            action = result.get("action")
+
+            if action in ("EXIT_STOP", "EXIT_TARGET"):
+                logger.info("%s | ORB MONITOR %s | %s", symbol, action, result.get("reason"))
+                continue
+
+            stop_changed = round(trade.current_stop, 5) != round(start_stop, 5)
+
+            if action == "MOVE_STOP" and stop_changed:
+                new_stop = str(round(trade.current_stop, 5))
+                modifier = getattr(self.connection, "modify_position", None)
+                if not callable(modifier):
+                    self._record_event(
+                        position_id, "ORB_MONITOR_STOP_PENDING",
+                        {"stop": new_stop, "reason": "modify_position unavailable"},
+                    )
+                    continue
+                try:
+                    response = modifier(
+                        position_id=position_id,
+                        stop_loss_price=new_stop,
+                    )
+                    if asyncio.iscoroutine(response):
+                        response = await response
+                    if not isinstance(response, dict):
+                        raise RuntimeError("Invalid modify_position response")
+                except Exception:
+                    logger.exception("ORB monitor stop update failed | %s", position_id)
+                    continue
+
+                position["stop_loss"] = new_stop
+                position["monitor_stop"] = new_stop
+                position["monitor_breakeven_done"] = trade.breakeven_done
+                if trade.breakeven_done:
+                    position["break_even_applied"] = True
+                    position["break_even_status"] = "APPLIED"
+                self._save_position(position)
+                self._record_event(
+                    position_id, "ORB_MONITOR_STOP_MOVED",
+                    {"stop": new_stop, "reason": result.get("reason"), "broker_response": response},
+                )
+                logger.info("%s | ORB MONITOR STOP MOVED | %s | %s", symbol, new_stop, result.get("reason"))
+
+            elif trade.breakeven_done != bool(position.get("monitor_breakeven_done", False)):
+                position["monitor_breakeven_done"] = trade.breakeven_done
+                self._save_position(position)
 
     # ==========================================================
     # TRADE OUTCOMES
