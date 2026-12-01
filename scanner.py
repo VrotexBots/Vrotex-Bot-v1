@@ -472,7 +472,137 @@ class MarketScanner:
         return None
 
     @staticmethod
-    def _orb_derive_levels(m1_candles, breakout, retest_candle, entry_price, spread):
+    def _orb_ema_side(m1_candles, period=100):
+        """Return 'BULLISH' if last completed close is above EMA(period),
+        'BEARISH' if below, else None. Uses only completed candles."""
+        rows = [r for r in (MarketScanner._orb_candle_row(c) for c in m1_candles) if r is not None]
+        rows.sort(key=lambda r: r["timestamp"])
+        if len(rows) < period:
+            return None
+        k = 2.0 / (period + 1)
+        ema = rows[0]["close"]
+        for r in rows[1:]:
+            ema = r["close"] * k + ema * (1 - k)
+        last = rows[-1]["close"]
+        if last > ema:
+            return "BULLISH"
+        if last < ema:
+            return "BEARISH"
+        return None
+
+    @staticmethod
+    def _orb_as_utc_datetime(value):
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            return None
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def _orb_candle_row(raw):
+        """Validated completed-candle row with a UTC timestamp, or None."""
+        if not isinstance(raw, dict):
+            return None
+        ts = MarketScanner._orb_candle_time(raw.get("time", raw.get("timestamp")))
+        if ts is None:
+            return None
+        try:
+            row = {k: float(raw[k]) for k in ("open", "high", "low", "close")}
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (
+            row["low"] <= 0
+            or row["high"] < max(row["open"], row["close"], row["low"])
+            or row["low"] > min(row["open"], row["close"], row["high"])
+        ):
+            return None
+        return {**row, "timestamp": ts}
+
+    @staticmethod
+    def _orb_build_zones(m1_candles, breakout, range_high, range_low, retest_time):
+        """Order block and fair value gap zones inside the opening range.
+
+        Displacement is the M1 breakout candle. OB = last opposite-colour
+        candle before displacement. FVG = three-candle gap (candle 1 and
+        candle 3 do not overlap) found around or after displacement. Both
+        must lie entirely inside the opening range. Fails closed to [].
+        """
+        direction = str(breakout.get("direction", "")).upper()
+        detected = MarketScanner._orb_as_utc_datetime(breakout.get("detected_at"))
+        if direction not in ("BULLISH", "BEARISH") or detected is None:
+            return []
+
+        rows = [r for r in (MarketScanner._orb_candle_row(c) for c in m1_candles) if r is not None]
+        rows.sort(key=lambda r: r["timestamp"])
+        rows = [r for r in rows if r["timestamp"] <= retest_time]
+        if not rows:
+            return []
+
+        # Displacement = breakout candle; fall back to the last candle at or before it.
+        disp_idx = None
+        for i, r in enumerate(rows):
+            if r["timestamp"] <= detected:
+                disp_idx = i
+            else:
+                break
+        if disp_idx is None or disp_idx < 1:
+            return []
+
+        bullish = direction == "BULLISH"
+
+        def inside(lo, hi):
+            return hi > lo and lo >= range_low and hi <= range_high
+
+        zones = []
+
+        for i in range(disp_idx - 1, -1, -1):
+            r = rows[i]
+            opposite = r["close"] < r["open"] if bullish else r["close"] > r["open"]
+            if opposite:
+                if inside(r["low"], r["high"]):
+                    zones.append({
+                        "type": "OB", "direction": direction,
+                        "high": r["high"], "low": r["low"], "validated": True,
+                    })
+                break
+
+        for i in range(len(rows) - 3, disp_idx - 2, -1):
+            c1, c3 = rows[i], rows[i + 2]
+            if bullish and c3["low"] > c1["high"]:
+                lo, hi = c1["high"], c3["low"]
+            elif not bullish and c1["low"] > c3["high"]:
+                lo, hi = c3["high"], c1["low"]
+            else:
+                continue
+            if inside(lo, hi):
+                zones.append({
+                    "type": "FVG", "direction": direction,
+                    "high": hi, "low": lo, "validated": True,
+                })
+                break
+
+        return zones
+
+    @staticmethod
+    def _orb_previous_day_levels(h1_candles, breakout_time):
+        """Previous UTC day high and low from H1 candles, as a list."""
+        when = MarketScanner._orb_as_utc_datetime(breakout_time)
+        if when is None:
+            return []
+        rows = [r for r in (MarketScanner._orb_candle_row(c) for c in h1_candles) if r is not None]
+        today = when.date()
+        earlier = [r for r in rows if r["timestamp"].astimezone(timezone.utc).date() < today]
+        if not earlier:
+            return []
+        day = max(r["timestamp"].astimezone(timezone.utc).date() for r in earlier)
+        day_rows = [r for r in earlier if r["timestamp"].astimezone(timezone.utc).date() == day]
+        return [max(r["high"] for r in day_rows), min(r["low"] for r in day_rows)]
+
+    @staticmethod
+    def _orb_derive_levels(m1_candles, breakout, retest_candle, entry_price, spread, liquidity_levels=None, zone_low=None, zone_high=None):
         """Derive stop beyond the post-breakout pullback and target at nearest
         confirmed opposing M1 swing liquidity. Missing levels fail closed."""
         from datetime import datetime
@@ -518,49 +648,31 @@ class MarketScanner:
             return None
         entry = float(entry_price)
 
-        # Confirmed swing liquidity uses only completed candles available
-        # at or before the retest; the still-forming M1 candle is excluded.
-        eligible_rows = [r for r in rows if r["timestamp"] <= retest_time]
-        pivots = []
-        for i in range(2, len(eligible_rows) - 2):
-            window = eligible_rows[i-2:i+3]
-            current = eligible_rows[i]
-            if direction == "BULLISH" and current["high"] == max(x["high"] for x in window):
-                if current["timestamp"] < retest_time and current["high"] > entry:
-                    pivots.append(current["high"])
-            elif direction == "BEARISH" and current["low"] == min(x["low"] for x in window):
-                if current["timestamp"] < retest_time and current["low"] < entry:
-                    pivots.append(current["low"])
-        if not pivots:
+        levels = [p for p in (liquidity_levels or []) if p is not None]
+        if zone_low is None or zone_high is None:
             return None
-
         if direction == "BULLISH":
-            stop = min(r["low"] for r in post) - spread
+            stop = zone_low - spread
             if not (stop < entry):
                 return None
-            # Skip liquidity closer than 1:3; take the nearest one at or beyond it.
+            # Previous session/day high at or beyond 1:3; otherwise 1:3 minimum.
             minimum_distance = (entry - stop) * MarketScanner.ORB_MIN_REWARD_RISK
-            qualified = [p for p in pivots if p - entry >= minimum_distance]
-            if not qualified:
-                return None
-            target = min(qualified)
-            if not (stop < entry < target):
-                return None
+            qualified = [p for p in levels if p - entry >= minimum_distance]
+            target = min(qualified) if qualified else entry + minimum_distance
         elif direction == "BEARISH":
-            stop = max(r["high"] for r in post) + spread
+            stop = zone_high + spread
             if not (entry < stop):
                 return None
-            # Skip liquidity closer than 1:3; take the nearest one at or beyond it.
             minimum_distance = (stop - entry) * MarketScanner.ORB_MIN_REWARD_RISK
-            qualified = [p for p in pivots if entry - p >= minimum_distance]
-            if not qualified:
-                return None
-            target = max(qualified)
-            if not (target < entry < stop):
-                return None
+            qualified = [p for p in levels if entry - p >= minimum_distance]
+            target = max(qualified) if qualified else entry - minimum_distance
         else:
             return None
-        return {"stop_loss": stop, "take_profit": target}
+        return {
+            "stop_loss": stop,
+            "take_profit": target,
+            "target_source": "LIQUIDITY" if qualified else "MINIMUM_1_TO_3",
+        }
 
     @staticmethod
     def _orb_lock_file():
@@ -2830,6 +2942,7 @@ class MarketScanner:
             # candle [-1] is never used for breakout or retest confirmation.
             if len(m1_candles) >= 2:
                 raw_m1 = m1_candles[-2]
+                raw_m1_prev = m1_candles[-3] if len(m1_candles) >= 3 else None
                 stamp = self._orb_candle_time(raw_m1.get("time", raw_m1.get("timestamp"))) if isinstance(raw_m1, dict) else None
                 if isinstance(stamp, datetime) and isinstance(raw_m1, dict):
                     completed_m1 = {**raw_m1, "timestamp": stamp}
@@ -2849,10 +2962,18 @@ class MarketScanner:
                             stored_breakout = self.orb_strategy_engine.get_detected_breakout(orb_session, symbol)
                             if not stored_breakout:
                                 close = self._number(completed_m1.get("close"))
-                                if close is None:
+                                prev_close = self._number(raw_m1_prev.get("close")) if isinstance(raw_m1_prev, dict) else None
+                                if close is None or prev_close is None:
                                     continue
-                                bullish = close > range_high
-                                bearish = close < range_low
+                                # Two consecutive closes beyond the range: confirmation + ultra-confirmation.
+                                bullish = close > range_high and prev_close > range_high
+                                bearish = close < range_low and prev_close < range_low
+                                # The breakout must agree with the EMA 100 side.
+                                ema_side = self._orb_ema_side(m1_candles)
+                                if bullish and ema_side != "BULLISH":
+                                    bullish = False
+                                if bearish and ema_side != "BEARISH":
+                                    bearish = False
                                 if bullish or bearish:
                                     breakout_result = self.orb_strategy_engine.detect_breakout(
                                         session=orb_session, symbol=symbol, breakout_candle=completed_m1
@@ -2887,14 +3008,33 @@ class MarketScanner:
                                     }
                                     continue
                                 entry_price = orb_quote["ask"] if direction == "BULLISH" else orb_quote["bid"]
+                                zones = self._orb_build_zones(
+                                    m1_candles, breakout, range_high, range_low, completed_m1["timestamp"],
+                                )
+                                if not zones:
+                                    market_data["orb_analysis"]["retests"][orb_session] = {
+                                        "status": "WAITING_FOR_OB_OR_FVG_INSIDE_RANGE",
+                                    }
+                                    continue
+                                liquidity = self._orb_previous_day_levels(
+                                    self._list(self._dict(market_data.get("H1")).get("candles")),
+                                    breakout.get("detected_at"),
+                                )
                                 levels = self._orb_derive_levels(
-                                    m1_candles, breakout, completed_m1, entry_price, orb_quote["spread"]
+                                    m1_candles, breakout, completed_m1, entry_price, orb_quote["spread"], liquidity,
+                                    zone_low=min(z["low"] for z in zones),
+                                    zone_high=max(z["high"] for z in zones),
                                 )
                                 if levels is None:
                                     market_data["orb_analysis"]["retests"][orb_session] = {
-                                        "status": "WAITING_FOR_PULLBACK_STRUCTURE_AND_OPPOSING_LIQUIDITY",
+                                        "status": "WAITING_FOR_PULLBACK_STRUCTURE",
                                     }
                                     continue
+                                previous_m1 = (
+                                    self._orb_candle_row(m1_candles[-3])
+                                    if len(m1_candles) >= 3
+                                    else None
+                                )
                                 retest_result = self.orb_strategy_engine.evaluate_entry(
                                     session=orb_session,
                                     symbol=symbol,
@@ -2903,6 +3043,8 @@ class MarketScanner:
                                     tolerance=self._orb_retest_tolerance_price(symbol),
                                     stop_loss=levels["stop_loss"],
                                     liquidity_target=levels["take_profit"],
+                                    entry_zones=zones,
+                                    previous_candle=previous_m1,
                                 )
                                 market_data["orb_analysis"]["retests"][orb_session] = retest_result
                                 if retest_result.get("success") is True:
@@ -2927,6 +3069,11 @@ class MarketScanner:
                 logger.info("%s | ORB STATUS | %s", symbol, " | ".join(stage_parts))
             except Exception:
                 logger.debug("ORB status logging failed | %s", symbol, exc_info=True)
+            try:
+                from trade_management import trade_manager as orb_trade_manager
+                await orb_trade_manager.apply_orb_monitor(symbol, m1_candles[:-1])
+            except Exception:
+                logger.exception("%s | ORB trade monitor failed", symbol)
             market_data["orb_analysis"]["status"] = "CHECKED"
 
             # Run both strategies before preparing SMC evidence.
