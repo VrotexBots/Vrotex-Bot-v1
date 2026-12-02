@@ -587,6 +587,26 @@ class MarketScanner:
         return zones
 
     @staticmethod
+    def _orb_swing_levels(m5_candles, lookback=2):
+        """Confirmed 5-minute swing highs and lows, as a flat list of prices.
+
+        A candle is a swing only if it is the extreme of itself and
+        `lookback` candles on each side. The newest `lookback` candles are
+        excluded because they cannot be confirmed yet.
+        """
+        rows = [r for r in (MarketScanner._orb_candle_row(c) for c in m5_candles) if r is not None]
+        rows.sort(key=lambda r: r["timestamp"])
+        levels = []
+        for i in range(lookback, len(rows) - lookback):
+            window = rows[i - lookback:i + lookback + 1]
+            mid = rows[i]
+            if mid["high"] == max(r["high"] for r in window):
+                levels.append(mid["high"])
+            if mid["low"] == min(r["low"] for r in window):
+                levels.append(mid["low"])
+        return levels
+
+    @staticmethod
     def _orb_previous_day_levels(h1_candles, breakout_time):
         """Previous UTC day high and low from H1 candles, as a list."""
         when = MarketScanner._orb_as_utc_datetime(breakout_time)
@@ -3019,6 +3039,8 @@ class MarketScanner:
                                 liquidity = self._orb_previous_day_levels(
                                     self._list(self._dict(market_data.get("H1")).get("candles")),
                                     breakout.get("detected_at"),
+                                ) + self._orb_swing_levels(
+                                    self._list(self._dict(market_data.get("M5")).get("candles")),
                                 )
                                 levels = self._orb_derive_levels(
                                     m1_candles, breakout, completed_m1, entry_price, orb_quote["spread"], liquidity,
@@ -3068,7 +3090,7 @@ class MarketScanner:
                     )
                 logger.info("%s | ORB STATUS | %s", symbol, " | ".join(stage_parts))
             except Exception:
-                logger.debug("ORB status logging failed | %s", symbol, exc_info=True)
+                logger.exception("%s | ORB STATUS FAILED - status line not written", symbol)
             try:
                 from trade_management import trade_manager as orb_trade_manager
                 await orb_trade_manager.apply_orb_monitor(symbol, m1_candles[:-1])
