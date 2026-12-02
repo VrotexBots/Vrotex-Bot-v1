@@ -371,13 +371,11 @@ class TradeManager:
         pending_instruments=(),
         as_of=None,
     ):
-        """Build the shared RiskSnapshot from persistent managed-trade history.
+        """Build the shared risk snapshot (dict) from persistent managed-trade history.
 
         Fails closed when the true midnight equity baseline is unavailable.
         `pending_instruments` must come from the live executor/order state.
         """
-        from risk_management import RiskSnapshot
-
         equity = self._decimal(current_equity)
         if equity is None or equity <= 0:
             raise ValueError("Current broker equity must be positive and finite.")
@@ -462,18 +460,18 @@ class TradeManager:
             if isinstance(symbol, str) and symbol.strip()
         }))
 
-        return RiskSnapshot(
-            equity=float(equity),
-            start_of_day_equity=start_equity,
-            daily_loss_percent=daily_loss_percent,
-            daily_losses_today=daily_losses,
-            open_trade_count=len(active_rows),
-            trades_taken_today=trades_taken,
-            trading_day=day,
-            active_instruments=active_symbols,
-            pending_instruments=pending_symbols,
-            consecutive_losses_today=consecutive_losses,
-        )
+        return {
+            "equity": float(equity),
+            "start_of_day_equity": start_equity,
+            "daily_loss_percent": daily_loss_percent,
+            "daily_losses_today": daily_losses,
+            "open_trade_count": len(active_rows),
+            "trades_taken_today": trades_taken,
+            "trading_day": day.isoformat(),
+            "active_instruments": active_symbols,
+            "pending_instruments": pending_symbols,
+            "consecutive_losses_today": consecutive_losses,
+        }
 
     # ==========================================================
     # HELPERS
