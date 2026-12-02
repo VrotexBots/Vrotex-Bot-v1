@@ -125,8 +125,8 @@ class CentralAuthorizationEngine:
             return reject("INVALID_ORB_DIRECTION")
         if entry_model not in self.ORB_ENTRY_MODELS:
             return reject("UNAPPROVED_ORB_ENTRY_MODEL")
-        if zone_type != "ORB_RANGE_BOUNDARY":
-            return reject("ENTRY_ZONE_MUST_BE_ORB_RANGE_BOUNDARY")
+        if zone_type not in ("ORB_RANGE_BOUNDARY", "OB", "FVG"):
+            return reject("ENTRY_ZONE_TYPE_NOT_APPROVED")
         if candidate.get("success") is not True:
             return reject("ENTRY_CANDIDATE_NOT_SUCCESSFUL")
 
@@ -175,22 +175,25 @@ class CentralAuthorizationEngine:
             return reject("ENTRY_STOP_TARGET_OR_ZONE_PRICE_MISSING")
         if min(entry, stop, target, zone_low, zone_high) <= 0:
             return reject("TRADE_LEVELS_MUST_BE_POSITIVE")
-        if abs(zone_high - zone_low) > 1e-10:
-            return reject("ORB_RANGE_BOUNDARY_MUST_BE_A_SINGLE_PRICE")
-        if not any(
-            abs(self._number(zone.get("low")) - zone_low) <= 1e-10
-            and abs(self._number(zone.get("high")) - zone_high) <= 1e-10
-            for zone in matching_zones
-        ):
-            return reject("CANDIDATE_ZONE_DOES_NOT_MATCH_CONFIRMED_ORB_BOUNDARY")
+        if zone_type == "ORB_RANGE_BOUNDARY":
+            if abs(zone_high - zone_low) > 1e-10:
+                return reject("ORB_RANGE_BOUNDARY_MUST_BE_A_SINGLE_PRICE")
+            if not any(
+                abs(self._number(zone.get("low")) - zone_low) <= 1e-10
+                and abs(self._number(zone.get("high")) - zone_high) <= 1e-10
+                for zone in matching_zones
+            ):
+                return reject("CANDIDATE_ZONE_DOES_NOT_MATCH_CONFIRMED_ORB_BOUNDARY")
+        elif zone_high <= zone_low:
+            # OB / FVG are price ranges. The scanner builds them inside the
+            # opening range; this gate checks they are a valid range.
+            return reject("ENTRY_ZONE_RANGE_INVALID")
         if direction == "BULLISH" and not (stop < entry < target):
             return reject("BULLISH_TRADE_LEVELS_INVALID")
         if direction == "BEARISH" and not (target < entry < stop):
             return reject("BEARISH_TRADE_LEVELS_INVALID")
         if str(candidate.get("target_type", "")).strip().upper() != "OPPOSING_LIQUIDITY":
             return reject("TARGET_MUST_BE_OPPOSING_LIQUIDITY")
-        if abs(target - entry) < 3.0 * abs(entry - stop):
-            return reject("ORB_MINIMUM_REWARD_RISK_1_TO_3_NOT_MET")
 
         retest = self._dict(candidate.get("retest_candle"))
         retest_high = self._number(retest.get("high"))
@@ -198,12 +201,8 @@ class CentralAuthorizationEngine:
         if retest_high is None or retest_low is None or retest_high < retest_low:
             return reject("VALID_RETEST_CANDLE_MISSING")
         boundary = zone_low
-        retest_tolerance = self._number(candidate.get("retest_tolerance")) or 0.0
-        if retest_tolerance < 0:
-            retest_tolerance = 0.0
-        if (retest_high < boundary - retest_tolerance
-                or retest_low > boundary + retest_tolerance):
-            return reject("RETEST_CANDLE_DID_NOT_TOUCH_ORB_BOUNDARY")
+        if retest_high < zone_low or retest_low > zone_high:
+            return reject("RETEST_CANDLE_DID_NOT_TOUCH_ENTRY_ZONE")
 
         # If an opening range is supplied, verify its high/low and ensure the
         # selected boundary is exactly the breakout side of that fixed range.
@@ -214,9 +213,12 @@ class CentralAuthorizationEngine:
             range_low = self._number(range_data.get("low"))
             if range_high is None or range_low is None or range_high <= range_low:
                 return reject("OPENING_RANGE_INVALID")
-            expected_boundary = range_high if direction == "BULLISH" else range_low
-            if abs(boundary - expected_boundary) > 1e-10:
-                return reject("BOUNDARY_DOES_NOT_MATCH_BREAKOUT_SIDE_OF_OPENING_RANGE")
+            if zone_type == "ORB_RANGE_BOUNDARY":
+                expected_boundary = range_high if direction == "BULLISH" else range_low
+                if abs(zone_low - expected_boundary) > 1e-10:
+                    return reject("BOUNDARY_DOES_NOT_MATCH_BREAKOUT_SIDE_OF_OPENING_RANGE")
+            elif zone_low < range_low - 1e-10 or zone_high > range_high + 1e-10:
+                return reject("ENTRY_ZONE_OUTSIDE_OPENING_RANGE")
 
         breakout_time = self._timestamp(breakout.get("detected_at"))
         # The completed M1 close itself is the breakout confirmation; there is
