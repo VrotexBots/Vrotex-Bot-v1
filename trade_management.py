@@ -373,7 +373,7 @@ class TradeManager:
     ):
         """Build the shared risk snapshot (dict) from persistent managed-trade history.
 
-        Fails closed when the true midnight equity baseline is unavailable.
+        If no midnight baseline exists, the first equity of the day is recorded as the baseline.
         `pending_instruments` must come from the live executor/order state.
         """
         equity = self._decimal(current_equity)
@@ -399,12 +399,19 @@ class TradeManager:
             """, (day.isoformat(),)).fetchone()
 
             if baseline is None:
-                raise RuntimeError(
-                    "Daily risk baseline unavailable for "
-                    f"{day.isoformat()} Africa/Johannesburg. "
-                    "Trading must remain blocked until a verified midnight "
-                    "equity snapshot is recorded."
-                )
+                # No midnight snapshot exists. Use the first equity seen today as the
+                # day's baseline. INSERT OR IGNORE keeps the first value for the rest
+                # of the day, so a later balance never resets the daily-loss maths.
+                db.execute("""
+                    INSERT OR IGNORE INTO vrotex_daily_risk_state (
+                        trading_day, start_of_day_equity, captured_at, source
+                    ) VALUES (?, ?, ?, ?)
+                """, (day.isoformat(), str(equity), stamp, "FIRST_EQUITY_OF_DAY"))
+                baseline = db.execute("""
+                    SELECT start_of_day_equity
+                    FROM vrotex_daily_risk_state
+                    WHERE trading_day = ?
+                """, (day.isoformat(),)).fetchone()
 
             rows = db.execute("""
                 SELECT symbol, status, outcome, opened_at, closed_at
