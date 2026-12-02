@@ -364,6 +364,34 @@ class TradeManager:
             "created": abs(float(row["captured_at"]) - stamp) < 0.001,
         }
 
+    def risk_slots_left(self, max_trades_at_risk=2, as_of=None):
+        """How many more trades can be taken today under the daily loss limit.
+
+        Each losing trade and each open trade uses one slot (each risks 1%).
+        With a 2% daily limit there are 2 slots: slots left = 2 - losses - open.
+        """
+        stamp = time.time() if as_of is None else float(as_of)
+        day = self._johannesburg_day(stamp)
+        day_start = datetime.combine(
+            day, datetime_time.min, tzinfo=self.RISK_TIMEZONE
+        ).timestamp()
+        day_end = datetime.combine(
+            date.fromordinal(day.toordinal() + 1),
+            datetime_time.min,
+            tzinfo=self.RISK_TIMEZONE,
+        ).timestamp()
+        with self._database() as db:
+            losses = db.execute("""
+                SELECT COUNT(*) AS n FROM vrotex_managed_trades
+                WHERE status = 'CLOSED' AND outcome = 'LOSS'
+                  AND opened_at >= ? AND opened_at < ?
+            """, (day_start, day_end)).fetchone()["n"]
+            open_now = db.execute("""
+                SELECT COUNT(*) AS n FROM vrotex_managed_trades
+                WHERE status = 'OPEN'
+            """).fetchone()["n"]
+        return max(0, int(max_trades_at_risk) - int(losses) - int(open_now))
+
     def build_risk_snapshot(
         self,
         current_equity,
