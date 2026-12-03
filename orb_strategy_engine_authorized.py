@@ -22,6 +22,7 @@ the central Vrotex authorization and risk controls.
 """
 
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 from orb_config import (
     ORB_ENABLED,
@@ -317,6 +318,24 @@ def _orb_reaction(c, prev, direction):
         return False
     far = (min(c["open"], c["close"]) - c["low"]) if bull else (c["high"] - max(c["open"], c["close"]))
     return far >= 2 * body
+
+
+def _orb_price_digits(history, cap=8):
+    """Decimals the instrument quotes, read from the raw candle prices."""
+    digits = 0
+    for c in history[-200:]:
+        for key in ("open", "high", "low", "close"):
+            text = repr(float(c[key]))
+            if "e" in text.lower() or "." not in text:
+                continue
+            digits = max(digits, len(text.split(".")[1].rstrip("0")))
+    return min(digits, cap)
+
+
+def _orb_round(value, digits, mode):
+    """Round a price to the instrument's precision, so no float noise reaches the broker."""
+    step = Decimal(1).scaleb(-digits)
+    return float(Decimal(repr(float(value))).quantize(step, rounding=mode))
 
 
 def _orb_target(entry, risk, direction, liquidity_levels):
@@ -796,6 +815,21 @@ class ORBStrategyEngine:
 
         direction = result["direction"]
         rc = result["reaction_candle"]
+
+        # Prices go to the broker as exact decimals. The stop is rounded outward and the
+        # target is recomputed from the rounded entry and stop, so 1:3 still holds.
+        digits = _orb_price_digits(history)
+        bullish = direction == ORB_BULLISH
+        entry_price = _orb_round(result["entry"], digits, ROUND_HALF_UP)
+        stop_price = _orb_round(result["stop"], digits, ROUND_FLOOR if bullish else ROUND_CEILING)
+        risk = (entry_price - stop_price) if bullish else (stop_price - entry_price)
+        if risk <= 0:
+            return {"success": False, "reason": "INVALID_STOP", "stage": "INVALID_STOP"}
+        target_price, target_source = _orb_target(entry_price, risk, direction, liquidity)
+        target_price = _orb_round(target_price, digits, ROUND_CEILING if bullish else ROUND_FLOOR)
+        result = {**result, "entry": entry_price, "stop": stop_price,
+                  "target": target_price, "target_source": target_source}
+
         candidate = {
             "strategy": "ORB",
             "session": session,
