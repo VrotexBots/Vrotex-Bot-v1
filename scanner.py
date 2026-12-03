@@ -710,6 +710,12 @@ class MarketScanner:
                 return {"status": "CONFIRMED", "request_id": request_id}
             if state == "FAILED":
                 return {"status": "FAILED", "request_id": request_id}
+            if state == "RETRY_AFTER":
+                # The broker refused the last order. Wait before sending it again, so a
+                # bad order is not sent on every scan.
+                if time.time() < float(execution_state.get("retry_at", 0)):
+                    return {"status": "RETRY_WAIT", "request_id": request_id}
+                self._orb_execution_states.pop(key, None)
             if state == "PENDING":
                 completed = getattr(executor := self.orb_execution_engine, "completed_orders", {})
                 confirmed = completed.get(request_id) if isinstance(completed, dict) else None
@@ -804,7 +810,9 @@ class MarketScanner:
             return {"status": "ORB_EXECUTOR_INVALID_RESPONSE"}
 
         status = str(result.get("status", "UNKNOWN")).upper()
-        if result.get("request_id") or status in ("SUBMITTED", "PENDING", "CONFIRMED"):
+        if status in ("SUBMITTED", "PENDING", "CONFIRMED") or (
+            result.get("request_id") and status not in ("ERROR", "FAILED", "REJECTED")
+        ):
             logger.info(
                 "%s | ORB ORDER SUBMITTED | Session=%s | Status=%s | Request=%s",
                 symbol, session, status, result.get("request_id"),
@@ -820,6 +828,18 @@ class MarketScanner:
             logger.info(
                 "%s | ORB POSITION CONFIRMED | Session=%s | Position ID=%s",
                 symbol, session, verification.get("position_id"),
+            )
+        elif status in ("ERROR", "REJECTED"):
+            # The broker refused the order or the request errored. No position exists, so the
+            # instrument is not locked. It retries after 60 seconds while the signal is fresh.
+            self._orb_execution_states[key] = {
+                "status": "RETRY_AFTER",
+                "request_id": result.get("request_id"),
+                "retry_at": time.time() + 60,
+            }
+            logger.error(
+                "%s | ORB ORDER REFUSED BY BROKER | Session=%s | Status=%s | Retry in 60s",
+                symbol, session, status,
             )
         elif status == "FAILED":
             self._orb_execution_states[key] = {"status": "FAILED", "request_id": result.get("request_id")}
@@ -3034,6 +3054,10 @@ class MarketScanner:
             age = (now - created).total_seconds() if isinstance(created, datetime) else None
             if age is None or age > 180:
                 # The entry is the close of the reaction candle. An old signal is not entered late.
+                logger.info(
+                    "%s | ORB signal stale, not entered | Session=%s | Age=%ss | Limit=180s",
+                    item["symbol"], item["session"], "unknown" if age is None else int(age),
+                )
                 item["market_data"]["orb_analysis"]["execution"][item["session"]] = {
                     "status": "ORB_SIGNAL_STALE_NOT_SUBMITTED",
                 }
@@ -3066,6 +3090,13 @@ class MarketScanner:
         for setup in sorted(setups, key=lambda s: (-s["steps"], s["target_distance"])):
             item = setup["item"]
             if id(item) in chosen_ids:
+                cand = item["candidate"]
+                logger.info(
+                    "%s | ORB candidate | Session=%s | %s | Zone=%s | Entry=%s | SL=%s | TP=%s | Steps=%s",
+                    item["symbol"], item["session"], cand.get("direction"), cand.get("zone_type"),
+                    cand.get("entry_price"), cand.get("stop_loss"), cand.get("take_profit"),
+                    cand.get("confirmed_steps"),
+                )
                 item["market_data"]["orb_analysis"]["execution"][item["session"]] = (
                     await self._process_orb_candidate(
                         item["session"], item["symbol"], item["candidate"], item["quote"]
