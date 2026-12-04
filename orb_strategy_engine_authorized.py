@@ -21,6 +21,9 @@ This module does NOT execute orders or bypass
 the central Vrotex authorization and risk controls.
 """
 
+import json
+import logging
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
@@ -51,7 +54,7 @@ from orb_risk_integration import (
 #
 # Defaults for the two rules that were open:
 #   ORB_TREND_EXIT_CANCELS_SETUP = True
-#   ORB_ORDER_BLOCK_RULE = "OPPOSITE_COLOUR"
+#   ORB_ORDER_BLOCK_RULE = "EXTREME_PIVOT"
 # ============================================================
 
 # ============================================================
@@ -75,51 +78,64 @@ from orb_risk_integration import (
 #    and before the entry, a close back through the EMA against the
 #    trade cancels the setup. This is the state TREND_LOST.
 #
-# 3. BREAKOUT
-#    A breakout is two consecutive completed 1-minute candles that
-#    both close beyond the range, in the EMA direction:
-#      - Bullish: both closes above the range top.
-#      - Bearish: both closes below the range bottom.
-#    A wick through the range does not count. Only a fresh cross
-#    counts: the completed 1-minute candle before the first of the two
-#    candles must still be inside the range. Later candles of the same
-#    move are not new breakouts.
-#    The breakout time is the time of the first of the two candles.
+# 3. BREAKOUT (a real displacement)
+#    A breakout is a run of consecutive completed 1-minute candles that
+#    each close beyond the range, in the EMA direction (above the EMA
+#    for a bullish breakout, below it for a bearish one). The run needs
+#    at least two closes. A wick through the range does not count.
+#    The displacement must be real:
+#      - Its wick reaches the Fibonacci -0.70 extension of the range.
+#        The range height is 100%. Bullish: range top + 70% of the
+#        range height. Bearish: range bottom - 70% of the range height.
+#        A move that stops short is a minor breakout and is ignored.
+#      - It leaves at least one fair value gap
+#        (ORB_REQUIRE_FVG_ON_BREAKOUT).
+#    A run is one breakout, however long it continues. If price goes
+#    back inside the range and breaks out again, that is a new breakout.
+#    The breakout time is the time of the first candle of the run.
 #    If a breakout has no zone (step 4), the next breakout is checked.
+#    Fakeout: if an opposite breakout (a real displacement of its own)
+#    arrives before the first one has produced an entry, the first is a
+#    fakeout (FAKEOUT_REVERSED) and the bot works the new breakout. A
+#    new breakout in the same direction before an entry replaces the
+#    earlier one (SUPERSEDED).
 #
 # 4. ZONE (order block and fair value gap)
-#    Both zones must lie entirely inside the opening range. A zone
-#    that sticks out of the range is not used.
+#    A zone may extend outside the opening range, but it must overlap
+#    the range. A zone entirely outside the range is not used.
 #
-#    Order block:
-#      - Search backwards from the candle before the breakout.
-#      - The first candle that is opposite in colour to the breakout
-#        move is the order block: a red candle for a bullish breakout,
-#        a green candle for a bearish breakout.
-#      - If that candle is inside the range, it is the order block.
-#        If it is not inside the range, there is no order block.
-#      - Only candles after the opening range are searched.
+#    Order block (the extreme pivot candle, the demand or supply zone):
+#      - Look at the candles after the opening range, up to and
+#        including the first candle of the breakout. The pivot is the
+#        candle with the lowest low (bullish breakout) or the highest
+#        high (bearish breakout). If several share the extreme, the
+#        latest one is the pivot.
+#      - The order block is the opposite-coloured candle at the pivot:
+#        red for a bullish breakout, green for a bearish one. If the
+#        pivot candle itself is the wrong colour, the nearest
+#        opposite-coloured candle up to 3 candles before it is used.
+#      - A red or green candle in the noise between the pivot and the
+#        breakout is not an order block.
 #
 #    Fair value gap:
-#      - A three-candle gap in the breakout move.
-#      - Bullish: candle 3's low is above candle 1's high.
-#        The gap runs from candle 1's high to candle 3's low.
-#      - Bearish: candle 1's low is below candle 3's high.
-#        The gap runs from candle 3's high to candle 1's low.
-#      - The search covers the breakout candle, two candles before it
-#        and two candles after it. The last gap found is used.
+#      - A three-candle gap in the displacement: candle 1 and candle 3
+#        do not overlap. Bullish: candle 3's low is above candle 1's
+#        high. Bearish: candle 1's low is below candle 3's high.
+#      - Gaps are searched from 3 candles before the breakout to one
+#        candle after the extension is reached.
+#      - The last gap that overlaps the range is the entry gap.
 #
 #    A breakout can have an order block, a fair value gap, both, or
-#    neither. Both are kept. If neither exists, the breakout is
-#    skipped and the next breakout is checked.
+#    neither. Both are kept. If neither overlaps the range, the
+#    breakout is skipped and the next breakout is checked.
 #
 # 5. RETEST
-#    The retest window is 60 minutes, counted from the breakout time.
-#    The retest is the first completed 1-minute candle after the
-#    breakout whose range overlaps a zone (its high is at or above the
-#    zone low, and its low is at or below the zone high).
-#    If no candle overlaps a zone within the 60 minutes, the setup
-#    expires (WINDOW_EXPIRED).
+#    The retest window is 60 minutes, counted from the first candle of
+#    the breakout. The retest is the first completed 1-minute candle,
+#    after the candle where the displacement reached its extension,
+#    that enters a zone (its range overlaps the zone, not just touches
+#    its edge). If none does within 60 minutes, the setup expires
+#    (WINDOW_EXPIRED).
 #
 # 6. REACTION CANDLE
 #    The reaction candle is a completed 1-minute candle that:
@@ -190,6 +206,14 @@ from orb_risk_integration import (
 #    reaction. Equal steps: the setup with the nearest liquidity
 #    target wins.
 #
+# MARKET JOURNAL (memory)
+#    Every breakout is recorded with its direction, its displacement
+#    and what happened to it: SIGNAL, FAKEOUT_REVERSED, TREND_LOST,
+#    WINDOW_EXPIRED, NO_ZONE or SUPERSEDED. At the start of each
+#    session the bot logs how that instrument and session behaved over
+#    the previous 5 days (ORB MEMORY). The journal is for the bot's
+#    record and for you. It does not change the strategy rules.
+#
 # CENTRAL CHECK BEFORE ANY ORDER
 #    Every candidate passes the central authorization gate, which
 #    checks: the order side matches the direction, the zone is one of
@@ -202,8 +226,17 @@ from orb_risk_integration import (
 ORB_EMA_PERIOD = 100
 ORB_RETEST_WINDOW = timedelta(minutes=60)
 ORB_MIN_REWARD_RISK = 3.0
+ORB_MIN_BREAKOUT_FRACTION = 0.70   # Fibonacci -0.70 extension of the range height, reached by the wick
+ORB_REQUIRE_FVG_ON_BREAKOUT = True  # a real displacement leaves a fair value gap
+ORB_JOURNAL_PATH = os.path.join("data", "vrotex_orb_journal.json")
+ORB_JOURNAL_KEEP_DAYS = 30
+ORB_PAPER_PATH = os.path.join("data", "vrotex_orb_paper.json")
+ORB_PAPER_KEEP_DAYS = 60
+ORB_PAPER_MAX_HOURS = 24
+ORB_MEMORY_MIN_SAMPLE = 8
+_orb_log = logging.getLogger("vrotex.orb_strategy")
 ORB_TREND_EXIT_CANCELS_SETUP = True
-ORB_ORDER_BLOCK_RULE = "OPPOSITE_COLOUR"
+ORB_ORDER_BLOCK_RULE = "EXTREME_PIVOT"
 ORB_BULLISH = "BULLISH"
 ORB_BEARISH = "BEARISH"
 
@@ -275,31 +308,52 @@ def _orb_inside(lo, hi, range_low, range_high):
     return hi > lo and lo >= range_low and hi <= range_high
 
 
+def _orb_overlaps(lo, hi, range_low, range_high):
+    """A zone may extend outside the range, as long as it overlaps the range."""
+    return hi > lo and hi >= range_low and lo <= range_high
+
+
 def _orb_order_block(candles, bo_idx, direction, range_low, range_high):
-    for i in range(bo_idx - 1, -1, -1):
-        c = candles[i]
-        if ORB_ORDER_BLOCK_RULE == "OPPOSITE_COLOUR":
-            opposite = _orb_bear(c) if direction == ORB_BULLISH else _orb_bull(c)
-            if opposite:
-                if _orb_inside(c["low"], c["high"], range_low, range_high):
-                    return {"type": "OB", "direction": direction, "low": c["low"], "high": c["high"], "validated": True}
-                return None
+    """Order block = the extreme pivot candle that started the displacement.
+
+    Pivot: the lowest low (bullish) or highest high (bearish) among the candles
+    after the opening range and before the breakout. If several share the extreme,
+    the latest is the pivot.
+    The order block is the opposite-coloured candle at that pivot: the pivot candle
+    itself, or the nearest opposite-coloured candle up to 3 candles before it
+    (red for a bullish breakout, green for a bearish one).
+    A noisy red or green candle between the pivot and the breakout is not an order block.
+    The order block may extend outside the range, but must overlap it.
+    """
+    window = candles[:bo_idx + 1]
+    if not window:
+        return None
+    bullish = direction == ORB_BULLISH
+    if bullish:
+        pivot = min(range(len(window)), key=lambda i: (window[i]["low"], -i))
+    else:
+        pivot = max(range(len(window)), key=lambda i: (window[i]["high"], i))
+    for i in range(pivot, max(-1, pivot - 4), -1):
+        c = window[i]
+        opposite = _orb_bear(c) if bullish else _orb_bull(c)
+        if opposite:
+            if _orb_overlaps(c["low"], c["high"], range_low, range_high):
+                return {"type": "OB", "direction": direction, "low": c["low"], "high": c["high"], "validated": True}
+            return None
     return None
 
 
-def _orb_fvg(candles, bo_idx, direction, range_low, range_high):
-    found = None
-    for i in range(max(0, bo_idx - 2), min(len(candles) - 2, bo_idx + 3)):
-        c1, c3 = candles[i], candles[i + 2]
+def _orb_fvg_gaps(candles, k_from, k_to, direction):
+    """Every three-candle gap (candle 1 and candle 3 do not overlap) whose first
+    candle is between k_from and k_to. Returns a list of (low, high)."""
+    gaps = []
+    for k in range(max(0, k_from), min(k_to, len(candles) - 2)):
+        c1, c3 = candles[k], candles[k + 2]
         if direction == ORB_BULLISH and c3["low"] > c1["high"]:
-            lo, hi = c1["high"], c3["low"]
+            gaps.append((c1["high"], c3["low"]))
         elif direction == ORB_BEARISH and c1["low"] > c3["high"]:
-            lo, hi = c3["high"], c1["low"]
-        else:
-            continue
-        if _orb_inside(lo, hi, range_low, range_high):
-            found = {"type": "FVG", "direction": direction, "low": lo, "high": hi, "validated": True}
-    return found
+            gaps.append((c3["high"], c1["low"]))
+    return gaps
 
 
 def _orb_reaction(c, prev, direction):
@@ -312,12 +366,12 @@ def _orb_reaction(c, prev, direction):
         prev_opposite = _orb_bear(prev) if bull else _orb_bull(prev)
         if prev_opposite and min(c["open"], c["close"]) <= min(prev["open"], prev["close"]) \
                 and max(c["open"], c["close"]) >= max(prev["open"], prev["close"]):
-            return True
+            return "ENGULFING"
     body = abs(c["close"] - c["open"])
     if body <= 0:
         return False
     far = (min(c["open"], c["close"]) - c["low"]) if bull else (c["high"] - max(c["open"], c["close"]))
-    return far >= 2 * body
+    return "REJECTION" if far >= 2 * body else False
 
 
 def _orb_price_digits(history, cap=8):
@@ -438,7 +492,7 @@ def orb_rank_setups(setups):
 
     Each setup: {"steps": int, "target_distance": float, ...}.
     """
-    return sorted(setups, key=lambda s: (-s["steps"], s["target_distance"]))
+    return sorted(setups, key=lambda s: (-s["steps"], -s.get("memory", 0.0), s["target_distance"]))
 
 
 def orb_pick_setups(setups, risk_slots_left):
@@ -448,55 +502,120 @@ def orb_pick_setups(setups, risk_slots_left):
     return orb_rank_setups(setups)[:risk_slots_left]
 
 
+def _orb_aligned(c, e, direction, range_high, range_low):
+    """A completed candle that closes beyond the range, on the correct side of the EMA."""
+    if e is None:
+        return False
+    if direction == ORB_BULLISH:
+        return c["close"] > range_high and c["close"] > e
+    return c["close"] < range_low and c["close"] < e
+
+
 def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels):
     """Runs steps 3 to 9 over the completed candles. Returns a stage dict.
 
-    Stages: WAITING_FOR_BREAKOUT, WAITING_FOR_ZONE, WAITING_FOR_RETEST,
-    WAITING_FOR_REACTION, TREND_LOST, WINDOW_EXPIRED, SIGNAL.
-    Every stage after a breakout also carries breakout_time, direction and zones.
+    Stages: WAITING_FOR_BREAKOUT, NO_FVG_IN_DISPLACEMENT, WAITING_FOR_ZONE,
+    WAITING_FOR_RETEST, WAITING_FOR_REACTION, TREND_LOST, WINDOW_EXPIRED,
+    FAKEOUT_REVERSED, SUPERSEDED, SIGNAL.
+    Every result carries breakout_log: one entry per breakout attempt with its
+    direction, displacement, outcome and the details behind that outcome.
     """
+    log = []
+
+    def finish(d):
+        return {**d, "breakout_log": log}
+
+    height = range_high - range_low
     closes = [c["close"] for c in history]
     ema_all = _orb_ema_series(closes)
     start = next((i for i, c in enumerate(history) if c["timestamp"] >= range_end), None)
-    if start is None:
-        return {"stage": "WAITING_FOR_BREAKOUT"}
+    if start is None or height <= 0:
+        return finish({"stage": "WAITING_FOR_BREAKOUT"})
     candles = history[start:]
     ema = ema_all[start:]
 
-    breakouts = []
-    for i in range(len(candles) - 1):
-        a, b = candles[i], candles[i + 1]
-        ea, eb = ema[i], ema[i + 1]
-        if ea is None or eb is None:
+    # A run is a stretch of consecutive closes beyond the range in the EMA direction.
+    runs = []
+    i = 0
+    while i < len(candles):
+        direction = None
+        if _orb_aligned(candles[i], ema[i], ORB_BULLISH, range_high, range_low):
+            direction = ORB_BULLISH
+        elif _orb_aligned(candles[i], ema[i], ORB_BEARISH, range_high, range_low):
+            direction = ORB_BEARISH
+        if direction is None:
+            i += 1
             continue
-        before = history[start + i - 1]["close"] if start + i - 1 >= 0 else None
-        fresh_up = before is None or before <= range_high
-        fresh_down = before is None or before >= range_low
-        if fresh_up and a["close"] > range_high and b["close"] > range_high and a["close"] > ea and b["close"] > eb:
-            breakouts.append((i, ORB_BULLISH))
-        elif fresh_down and a["close"] < range_low and b["close"] < range_low and a["close"] < ea and b["close"] < eb:
-            breakouts.append((i, ORB_BEARISH))
+        j = i
+        while j + 1 < len(candles) and _orb_aligned(candles[j + 1], ema[j + 1], direction, range_high, range_low):
+            j += 1
+        runs.append((i, j, direction))
+        i = j + 1
+
+    # A run is a breakout when it has at least two closes beyond the range, its wick reaches
+    # the -0.70 Fibonacci extension of the range height (70% beyond the edge), and the
+    # displacement leaves at least one fair value gap.
+    breakouts = []
+    for first, last_c, direction in runs:
+        if last_c - first + 1 < 2:
+            continue
+        span = range(first, last_c + 1)
+        if direction == ORB_BULLISH:
+            level = range_high + ORB_MIN_BREAKOUT_FRACTION * height
+            reach = next((k for k in span if candles[k]["high"] >= level), None)
+            frac = (max(candles[k]["high"] for k in span) - range_high) / height
+        else:
+            level = range_low - ORB_MIN_BREAKOUT_FRACTION * height
+            reach = next((k for k in span if candles[k]["low"] <= level), None)
+            frac = (range_low - min(candles[k]["low"] for k in span)) / height
+        entry_log = {"time": candles[first]["timestamp"].isoformat(), "direction": direction,
+                     "displacement": round(frac, 3), "outcome": None, "detail": {}}
+        log.append(entry_log)
+        if reach is None:
+            entry_log["outcome"] = "SMALL_BREAKOUT"
+            continue
+        gaps = _orb_fvg_gaps(candles, first - 3, reach + 1, direction)
+        entry_log["detail"]["fvg"] = bool(gaps)
+        entry_log["detail"]["reach_time"] = candles[reach]["timestamp"].isoformat()
+        if ORB_REQUIRE_FVG_ON_BREAKOUT and not gaps:
+            entry_log["outcome"] = "NO_FVG"
+            continue
+        breakouts.append({"first": first, "reach": reach, "direction": direction,
+                          "disp": frac, "gaps": gaps, "log": entry_log})
+
     if not breakouts:
-        return {"stage": "WAITING_FOR_BREAKOUT"}
+        if log and log[-1]["outcome"] == "NO_FVG":
+            return finish({"stage": "NO_FVG_IN_DISPLACEMENT"})
+        return finish({"stage": "WAITING_FOR_BREAKOUT"})
 
     last = {"stage": "WAITING_FOR_ZONE"}
-    for bo_idx, direction in breakouts:
+    for n, bo in enumerate(breakouts):
+        bo_idx, reach, direction, disp = bo["first"], bo["reach"], bo["direction"], bo["disp"]
+        entry_log = bo["log"]
         bo_time = candles[bo_idx]["timestamp"]
+        nxt = breakouts[n + 1] if n + 1 < len(breakouts) else None
+        end = nxt["first"] if nxt else len(candles)
+
         zones = []
         ob = _orb_order_block(candles, bo_idx, direction, range_low, range_high)
         if ob:
             zones.append(ob)
-        fvg = _orb_fvg(candles, bo_idx, direction, range_low, range_high)
-        if fvg:
-            zones.append(fvg)
+        overlapping = [g for g in bo["gaps"] if _orb_overlaps(g[0], g[1], range_low, range_high)]
+        if overlapping:
+            lo, hi = overlapping[-1]
+            zones.append({"type": "FVG", "direction": direction, "low": lo, "high": hi, "validated": True})
+        entry_log["detail"]["zones"] = [[z["type"], z["low"], z["high"]] for z in zones]
         if not zones:
+            entry_log["outcome"] = "NO_ZONE"
             last = {"stage": "WAITING_FOR_ZONE"}
             continue
 
         deadline = bo_time + ORB_RETEST_WINDOW
         retested = False
         outcome = {"stage": "WAITING_FOR_RETEST"}
-        for j in range(bo_idx + 1, len(candles)):
+        # The retest starts after the displacement has reached its extension. A retest has to
+        # enter the zone, so the candle that forms the gap edge is not a retest.
+        for j in range(reach + 1, end):
             c = candles[j]
             prev = candles[j - 1]
             if not retested and c["timestamp"] > deadline:
@@ -507,11 +626,13 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
                 if (direction == ORB_BULLISH and c["close"] < e) or (direction == ORB_BEARISH and c["close"] > e):
                     outcome = {"stage": "TREND_LOST"}
                     break
-            touched = [z for z in zones if c["high"] >= z["low"] and c["low"] <= z["high"]]
+            touched = [z for z in zones if c["high"] > z["low"] and c["low"] < z["high"]]
             if not touched:
                 continue
             retested = True
-            if _orb_reaction(c, prev, direction):
+            entry_log["detail"]["retested"] = True
+            kind = _orb_reaction(c, prev, direction)
+            if kind:
                 zone = touched[0]
                 entry = c["close"]
                 if direction == ORB_BULLISH:
@@ -524,10 +645,12 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
                     outcome = {"stage": "INVALID_STOP"}
                     break
                 target, source = _orb_target(entry, risk, direction, liquidity_levels)
-                return {
+                entry_log["outcome"] = "SIGNAL"
+                return finish({
                     "stage": "SIGNAL",
                     "direction": direction,
                     "breakout_time": bo_time,
+                    "displacement": disp,
                     "zones": zones,
                     "zone": zone,
                     "entry": entry,
@@ -535,13 +658,335 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
                     "target": target,
                     "target_source": source,
                     "reaction_candle": c,
+                    "reaction_kind": kind,
                     "entry_time": c["timestamp"],
-                }
+                })
             outcome = {"stage": "WAITING_FOR_REACTION"}
+
         if outcome["stage"] in ("WAITING_FOR_RETEST", "WAITING_FOR_REACTION"):
-            return {**outcome, "direction": direction, "breakout_time": bo_time, "zones": zones}
-        last = {**outcome, "direction": direction, "breakout_time": bo_time, "zones": zones}
-    return last
+            if nxt is not None:
+                # A later breakout arrived before this one produced an entry. An opposite
+                # breakout means this one was a fakeout; the bot moves on to the new one.
+                outcome = {"stage": "FAKEOUT_REVERSED" if nxt["direction"] != direction else "SUPERSEDED"}
+            else:
+                entry_log["outcome"] = outcome["stage"]
+                return finish({**outcome, "direction": direction, "breakout_time": bo_time,
+                               "displacement": disp, "zones": zones})
+        entry_log["outcome"] = outcome["stage"]
+        last = {**outcome, "direction": direction, "breakout_time": bo_time,
+                "displacement": disp, "zones": zones}
+    return finish(last)
+
+
+# ---- learning layer -------------------------------------------------------------
+# Every signal is followed candle by candle until it reaches its target or its stop,
+# whether or not the bot took the trade. Each result gets a reason. Similar past
+# results are looked up for the next setup. Entry rules never change automatically.
+
+def _orb_paper_load():
+    try:
+        with open(ORB_PAPER_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _orb_paper_save(data):
+    try:
+        os.makedirs(os.path.dirname(ORB_PAPER_PATH) or ".", exist_ok=True)
+        tmp = ORB_PAPER_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, ORB_PAPER_PATH)
+    except OSError:
+        _orb_log.warning("ORB paper journal could not be saved", exc_info=True)
+
+
+def orb_paper_open(candidate, result, range_high, range_low):
+    """Start following a signal. Safe to call every scan: one record per breakout."""
+    entry_time = result["entry_time"]
+    pid = "|".join([
+        entry_time.astimezone(timezone.utc).date().isoformat(), candidate["session"],
+        candidate["symbol"], candidate["direction"], result["breakout_time"].isoformat(),
+    ])
+    data = _orb_paper_load()
+    if pid in data:
+        return pid
+    risk = abs(candidate["entry_price"] - candidate["stop_loss"])
+    data[pid] = {
+        "id": pid, "date": entry_time.astimezone(timezone.utc).date().isoformat(),
+        "session": candidate["session"], "symbol": candidate["symbol"],
+        "direction": candidate["direction"], "zone_type": candidate["zone_type"],
+        "reaction": result.get("reaction_kind"), "displacement": round(result.get("displacement") or 0.0, 3),
+        "entry": candidate["entry_price"], "stop": candidate["stop_loss"], "target": candidate["take_profit"],
+        "risk": risk, "reward_r": round(abs(candidate["take_profit"] - candidate["entry_price"]) / risk, 3) if risk else 0.0,
+        "entry_time": entry_time.isoformat(), "range_high": range_high, "range_low": range_low,
+        "taken": None, "not_taken_reason": None, "status": "OPEN", "resolved_time": None,
+        "result_r": None, "mfe_r": 0.0, "mae_r": 0.0, "tags": [], "watch_after_stop": False,
+        "after_stop_target_hit": None,
+    }
+    cutoff = (entry_time - timedelta(days=ORB_PAPER_KEEP_DAYS)).astimezone(timezone.utc).date().isoformat()
+    data = {k: v for k, v in data.items() if v.get("date", "") >= cutoff}
+    _orb_paper_save(data)
+    return pid
+
+
+def orb_paper_mark(session, symbol, direction, taken, reason, day):
+    """Record whether the bot actually took the signal, and if not, why."""
+    data = _orb_paper_load()
+    changed = False
+    for t in data.values():
+        if (t["session"], t["symbol"], t["direction"], t["date"]) == (session, symbol, direction, day) \
+                and t["status"] == "OPEN" and t.get("taken") != taken:
+            t["taken"] = taken
+            t["not_taken_reason"] = None if taken else str(reason)
+            changed = True
+    if changed:
+        _orb_paper_save(data)
+    return changed
+
+
+def _orb_loss_tags(trade, path, ema_by_ts):
+    """Why a stop was hit, from what price did between the entry and the stop."""
+    bullish = trade["direction"] == ORB_BULLISH
+    tags = []
+    if any(trade["range_low"] <= c["close"] <= trade["range_high"] for c in path):
+        tags.append("BREAKOUT_FAILED_CLOSED_BACK_IN_RANGE")
+    for c in path:
+        e = ema_by_ts.get(c["timestamp"])
+        if e is not None and ((bullish and c["close"] < e) or (not bullish and c["close"] > e)):
+            tags.append("TREND_LOST_EMA_CROSS")
+            break
+    return tags or ["STOPPED_WITHOUT_STRUCTURE_BREAK"]
+
+
+def orb_paper_update(symbol, candles, now_utc):
+    """Follow every open signal of this symbol forward through the completed candles.
+    Returns the list of (trade, event) that changed."""
+    data = _orb_paper_load()
+    if not data:
+        return []
+    before = json.dumps(data, sort_keys=True)
+    rows = _orb_rows(candles)
+    if not rows:
+        return []
+    ema_series = _orb_ema_series([r["close"] for r in rows])
+    ema_by_ts = {r["timestamp"]: e for r, e in zip(rows, ema_series)}
+    events = []
+    for t in data.values():
+        if t.get("symbol") != symbol or not t.get("entry_time"):
+            continue                                   # skip a malformed record instead of failing
+        entry_time = _orb_time(t["entry_time"])
+        after = entry_time + timedelta(minutes=1)          # the signal candle closes one minute after it opens
+        horizon = entry_time + timedelta(hours=ORB_PAPER_MAX_HOURS)
+        bullish = t["direction"] == ORB_BULLISH
+        risk = t["risk"]
+        if not risk or risk <= 0:
+            continue
+
+        if t["status"] == "OPEN":
+            path, mfe, mae, hit = [], 0.0, 0.0, None
+            for r in rows:
+                if r["timestamp"] < after:
+                    continue
+                path.append(r)
+                if bullish:
+                    favour, adverse = (r["high"] - t["entry"]) / risk, (t["entry"] - r["low"]) / risk
+                    stop_hit, target_hit = r["low"] <= t["stop"], r["high"] >= t["target"]
+                else:
+                    favour, adverse = (t["entry"] - r["low"]) / risk, (r["high"] - t["entry"]) / risk
+                    stop_hit, target_hit = r["high"] >= t["stop"], r["low"] <= t["target"]
+                mfe, mae = max(mfe, favour), max(mae, adverse)
+                if stop_hit:                                # a candle that touches both counts as the stop
+                    hit = "SL"
+                    break
+                if target_hit:
+                    hit = "TP"
+                    break
+                if r["timestamp"] >= horizon:
+                    break
+            if hit:
+                t["status"], t["resolved_time"] = hit, path[-1]["timestamp"].isoformat()
+                t["result_r"] = t["reward_r"] if hit == "TP" else -1.0
+                t["mfe_r"], t["mae_r"] = round(mfe, 2), round(mae, 2)
+                if hit == "TP":
+                    t["tags"] = ["TARGET_REACHED", "DEEP_PULLBACK_BEFORE_TARGET" if mae >= 0.5 else "CLEAN_RUN"]
+                else:
+                    t["tags"] = _orb_loss_tags(t, path, ema_by_ts)
+                    t["watch_after_stop"] = True
+                events.append((dict(t), "RESOLVED"))
+            elif path and path[-1]["timestamp"] >= horizon:
+                t["status"] = "EXPIRED"
+                t["mfe_r"], t["mae_r"] = round(mfe, 2), round(mae, 2)
+                events.append((dict(t), "EXPIRED"))
+            else:
+                t["mfe_r"], t["mae_r"] = round(mfe, 2), round(mae, 2)
+
+        elif t["status"] == "SL" and t.get("watch_after_stop"):
+            resolved = _orb_time(t["resolved_time"])
+            for r in rows:
+                if r["timestamp"] <= resolved:
+                    continue
+                reached = r["high"] >= t["target"] if bullish else r["low"] <= t["target"]
+                if reached:
+                    t["after_stop_target_hit"], t["watch_after_stop"] = True, False
+                    t["tags"] = list(t["tags"]) + ["STOP_HUNT_TARGET_REACHED_AFTER"]
+                    events.append((dict(t), "AFTER_STOP_TARGET_HIT"))
+                    break
+                if r["timestamp"] >= horizon:
+                    t["after_stop_target_hit"], t["watch_after_stop"] = False, False
+                    break
+    if json.dumps(data, sort_keys=True) != before:
+        _orb_paper_save(data)
+    return events
+
+
+def orb_memory_lookup(symbol, session, zone_type):
+    """How similar past signals ended: same instrument, session and zone type."""
+    rows = [t for t in _orb_paper_load().values()
+            if t.get("symbol") == symbol and t.get("session") == session
+            and t.get("zone_type") == zone_type and t.get("status") in ("TP", "SL")
+            and t.get("result_r") is not None]
+    wins = [t for t in rows if t["status"] == "TP"]
+    reasons = {}
+    for t in rows:
+        if t["status"] == "SL":
+            for tag in t.get("tags", []):
+                reasons[tag] = reasons.get(tag, 0) + 1
+    stop_hunts = sum(1 for t in rows if t["status"] == "SL" and t.get("after_stop_target_hit"))
+    n = len(rows)
+    return {
+        "n": n, "wins": len(wins), "losses": n - len(wins),
+        "avg_r": round(sum(t["result_r"] for t in rows) / n, 3) if n else 0.0,
+        "loss_reasons": reasons, "stop_hunts": stop_hunts,
+        "enough": n >= ORB_MEMORY_MIN_SAMPLE,
+    }
+
+
+def orb_paper_review(session, symbol, now_utc, days=1):
+    """Plain-language lines about the previous day's signals for this instrument and session."""
+    today = now_utc.astimezone(timezone.utc).date()
+    first = (today - timedelta(days=days)).isoformat()
+    lines = []
+    for t in sorted((v for v in _orb_paper_load().values() if isinstance(v, dict) and v.get("entry_time")),
+                    key=lambda x: x["entry_time"]):
+        if t.get("symbol") != symbol or t.get("session") != session:
+            continue
+        if not (first <= t.get("date", "") < today.isoformat()):
+            continue
+        if t.get("taken") is False:
+            took = "NOT TAKEN (%s)" % t.get("not_taken_reason")
+        elif t.get("taken") is True:
+            took = "TAKEN"
+        else:
+            took = "not recorded"
+        end = {"TP": "reached the target", "SL": "hit the stop", "EXPIRED": "did not finish in 24h",
+               "OPEN": "still open"}.get(t["status"], t["status"])
+        why = ", ".join(t.get("tags", [])) or "-"
+        lines.append(
+            "%s %s %s | %s | it %s (%s R) | %s" % (
+                t["direction"], t["zone_type"], t["entry_time"][11:16], took, end,
+                t["result_r"] if t["result_r"] is not None else "?", why))
+    return lines
+
+
+# ---- market journal: records what each breakout did. It does not change the strategy. ----
+def _orb_journal_load():
+    try:
+        with open(ORB_JOURNAL_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _orb_journal_save(data):
+    try:
+        os.makedirs(os.path.dirname(ORB_JOURNAL_PATH) or ".", exist_ok=True)
+        tmp = ORB_JOURNAL_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, ORB_JOURNAL_PATH)
+    except OSError:
+        _orb_log.warning("ORB journal could not be saved", exc_info=True)
+
+
+def orb_journal_record(session, symbol, breakout_log, now_utc):
+    """Store each breakout and its outcome. Returns True if anything changed."""
+    data = _orb_journal_load()
+    day = now_utc.astimezone(timezone.utc).date().isoformat()
+    changed = False
+    for item in breakout_log:
+        if not item.get("outcome"):
+            continue
+        key = f"{day}|{session}|{symbol}|{item['time']}|{item['direction']}"
+        entry = {"date": day, "session": session, "symbol": symbol, "time": item["time"],
+                 "direction": item["direction"], "displacement": item["displacement"],
+                 "outcome": item["outcome"]}
+        if data.get(key) != entry:
+            data[key] = entry
+            changed = True
+            _orb_log.info(
+                "%s | ORB JOURNAL | Session=%s | %s | Displacement=%s%% | Outcome=%s",
+                symbol, session, item["direction"], int(round(item["displacement"] * 100)), item["outcome"],
+            )
+    if changed:
+        cutoff = (now_utc - timedelta(days=ORB_JOURNAL_KEEP_DAYS)).astimezone(timezone.utc).date().isoformat()
+        data = {k: v for k, v in data.items() if v.get("date", "") >= cutoff}
+        _orb_journal_save(data)
+    return changed
+
+
+ORB_OUTCOME_REASON = {
+    "SMALL_BREAKOUT": "a minor breakout, the wick did not reach the -0.70 extension, so it was ignored",
+    "NO_FVG": "the displacement left no fair value gap, so it was not a real breakout",
+    "NO_ZONE": "no order block or fair value gap overlapped the range",
+    "TREND_LOST": "price closed back through the EMA before an entry",
+    "WINDOW_EXPIRED": "price did not retest the zone within 60 minutes",
+    "WAITING_FOR_RETEST": "price never came back to the zone before the session ended",
+    "WAITING_FOR_REACTION": "price entered the zone but no engulfing or rejection candle formed",
+    "FAKEOUT_REVERSED": "an opposite breakout reversed it, so it was a fakeout",
+    "SUPERSEDED": "a later breakout in the same direction replaced it",
+}
+
+
+def orb_journal_review(session, symbol, now_utc, days=1):
+    """Why each non-signal breakout of the previous day did not become a trade."""
+    today = now_utc.astimezone(timezone.utc).date()
+    first = (today - timedelta(days=days)).isoformat()
+    lines = []
+    for e in sorted(_orb_journal_load().values(), key=lambda x: x.get("time", "")):
+        if e.get("symbol") != symbol or e.get("session") != session:
+            continue
+        if not (first <= e.get("date", "") < today.isoformat()) or e.get("outcome") == "SIGNAL":
+            continue
+        reason = ORB_OUTCOME_REASON.get(e.get("outcome"), e.get("outcome"))
+        lines.append("%s breakout %s (reached %d%% of the range beyond the edge) | no trade: %s" % (
+            e.get("direction"), str(e.get("time", ""))[11:16], int(round(float(e.get("displacement", 0)) * 100)), reason))
+    return lines
+
+
+def orb_journal_summary(session, symbol, now_utc, days=5):
+    """What this instrument and session did over the previous days."""
+    data = _orb_journal_load()
+    today = now_utc.astimezone(timezone.utc).date()
+    first = (today - timedelta(days=days)).isoformat()
+    rows = [e for e in data.values()
+            if e.get("symbol") == symbol and e.get("session") == session
+            and first <= e.get("date", "") < today.isoformat()]
+
+    def count(*names):
+        return sum(1 for e in rows if e.get("outcome") in names)
+
+    return {
+        "days": days,
+        "breakouts": len(rows),
+        "signals": count("SIGNAL"),
+        "fakeouts": count("FAKEOUT_REVERSED", "TREND_LOST"),
+        "expired": count("WINDOW_EXPIRED"),
+        "no_zone": count("NO_ZONE"),
+    }
 
 
 class ORBStrategyEngine:
@@ -803,12 +1248,35 @@ class ORBStrategyEngine:
                 "confirmation_method": "TWO_M1_CLOSES_BEYOND_RANGE_IN_EMA_DIRECTION",
                 "detected_at": result["breakout_time"],
                 "breakout_level": range_high if direction == ORB_BULLISH else range_low,
+                "displacement": result.get("displacement"),
+                "fvg_in_displacement": True,
+                "fvg_required": ORB_REQUIRE_FVG_ON_BREAKOUT,
                 "entry_zones": result["zones"],
             }
             self.detected_breakouts[key] = breakout.copy()
             self.confirmed_breakouts[key] = breakout.copy()
 
         self._set_status(session, symbol, stage, {"direction": result.get("direction")})
+
+        # Market journal: what each breakout did today, and a short memory of recent days.
+        try:
+            memory_key = (now_utc.date().isoformat(), session, symbol)
+            logged = self.__dict__.setdefault("_orb_memory_logged", set())
+            if memory_key not in logged:
+                logged.add(memory_key)
+                m = orb_journal_summary(session, symbol, now_utc)
+                _orb_log.info(
+                    "%s | ORB MEMORY | Session=%s | Last %s days: breakouts=%s fakeouts=%s signals=%s expired=%s no_zone=%s",
+                    symbol, session, m["days"], m["breakouts"], m["fakeouts"], m["signals"], m["expired"], m["no_zone"],
+                )
+            reviewed = self.__dict__.setdefault("_orb_review_logged", set())
+            if memory_key not in reviewed:
+                reviewed.add(memory_key)
+                for line in orb_paper_review(session, symbol, now_utc) + orb_journal_review(session, symbol, now_utc):
+                    _orb_log.info("%s | ORB REVIEW | %s | yesterday: %s", symbol, session, line)
+            orb_journal_record(session, symbol, result.get("breakout_log", []), now_utc)
+        except Exception:
+            _orb_log.warning("%s | ORB journal failed", symbol, exc_info=True)
 
         if stage != "SIGNAL":
             return {"success": False, "reason": stage, "stage": stage}
@@ -854,9 +1322,33 @@ class ORBStrategyEngine:
             "created_at": result["entry_time"],
             "success": True,
             "candidate_source": "ORB_STRATEGY_ENGINE",
+            "breakout_displacement": result.get("displacement"),
             "confirmed_steps": orb_confirmed_steps(result["zones"], True, True, True),
             "target_distance": abs(result["target"] - result["entry"]),
         }
+        # What similar past signals did. Informational, and a tie-breaker between equal
+        # setups once there are enough examples. It never blocks or changes an entry.
+        try:
+            mem = orb_memory_lookup(symbol, session, candidate["zone_type"])
+            candidate["memory_n"] = mem["n"]
+            candidate["memory_expectancy"] = mem["avg_r"] if mem["enough"] else None
+            if mem["enough"]:
+                top = max(mem["loss_reasons"], key=mem["loss_reasons"].get) if mem["loss_reasons"] else "none"
+                _orb_log.info(
+                    "%s | ORB MEMORY MATCH | %s %s | similar setups n=%s wins=%s losses=%s avg=%+.2fR | "
+                    "most common loss reason=%s | stopped out then target reached=%s",
+                    symbol, session, candidate["zone_type"], mem["n"], mem["wins"], mem["losses"],
+                    mem["avg_r"], top, mem["stop_hunts"],
+                )
+            else:
+                _orb_log.info(
+                    "%s | ORB MEMORY MATCH | %s %s | only %s of %s examples so far, ranking unchanged",
+                    symbol, session, candidate["zone_type"], mem["n"], ORB_MEMORY_MIN_SAMPLE,
+                )
+            orb_paper_open(candidate, result, range_high, range_low)
+        except Exception:
+            _orb_log.warning("%s | ORB memory/paper tracking failed", symbol, exc_info=True)
+
         self.entry_engine.completed_candidates[(session, symbol, direction)] = candidate.copy()
         self._set_status(session, symbol, "ENTRY_CANDIDATE_READY", {"direction": direction})
 
@@ -875,6 +1367,33 @@ class ORBStrategyEngine:
         except (TypeError, ValueError):
             return None
         return number if number == number and abs(number) != float("inf") else None
+
+    def update_paper_trades(self, symbol, m1_candles, now_utc=None):
+        """Follow every open signal of this symbol through the latest completed candles.
+        Runs every scan, also after the session window has closed."""
+        now_utc = _orb_time(now_utc) or datetime.now(timezone.utc)
+        for t, event in orb_paper_update(str(symbol).upper(), m1_candles, now_utc):
+            if event == "RESOLVED":
+                _orb_log.info(
+                    "%s | ORB PAPER RESULT | %s | %s %s | %s | %+.2fR | MFE=%.2fR MAE=%.2fR | taken=%s%s | why: %s",
+                    t["symbol"], t["session"], t["direction"], t["zone_type"], t["status"], t["result_r"],
+                    t["mfe_r"], t["mae_r"], t["taken"],
+                    "" if t["taken"] is not False else " (%s)" % t["not_taken_reason"], ", ".join(t["tags"]),
+                )
+            elif event == "AFTER_STOP_TARGET_HIT":
+                _orb_log.info(
+                    "%s | ORB PAPER LESSON | %s | %s %s | stopped out, then price reached the target",
+                    t["symbol"], t["session"], t["direction"], t["zone_type"],
+                )
+            elif event == "EXPIRED":
+                _orb_log.info("%s | ORB PAPER | %s | %s did not finish within %sh",
+                              t["symbol"], t["session"], t["direction"], ORB_PAPER_MAX_HOURS)
+
+    def paper_mark(self, session, symbol, direction, taken, reason, now_utc=None):
+        """Tell the learning layer whether the signal was actually traded, and why not."""
+        now_utc = _orb_time(now_utc) or datetime.now(timezone.utc)
+        return orb_paper_mark(str(session).upper(), str(symbol).upper(), str(direction).upper(),
+                              bool(taken), reason, now_utc.astimezone(timezone.utc).date().isoformat())
 
     def get_opening_range(self, session, symbol):
 
@@ -1044,3 +1563,9 @@ class ORBStrategyEngine:
             session,
             symbol,
         )
+
+        # The central gate keeps one approval per session and instrument. It must be cleared
+        # with the rest of the session, or the next day's setup is refused as already authorized.
+        reset_gate = getattr(self.authorization_engine, "reset_orb_session", None)
+        if callable(reset_gate):
+            reset_gate(session, symbol)
