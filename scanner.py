@@ -549,10 +549,18 @@ class MarketScanner:
         key = (str(session).upper(), str(symbol).upper())
 
         execution_state = self._orb_execution_states.get(key)
-        if not isinstance(execution_state, dict):
-            window = self.orb_strategy_engine.get_session_status(session)
-            window_open = window.get("opening_time") if isinstance(window, dict) else None
-            if isinstance(window_open, datetime) and datetime.now(timezone.utc) > window_open + timedelta(minutes=self.ORB_WINDOW_MINUTES):
+        state_now = str(execution_state.get("status", "")).upper() if isinstance(execution_state, dict) else ""
+        window = self.orb_strategy_engine.get_session_status(session)
+        window_open = window.get("opening_time") if isinstance(window, dict) else None
+        if isinstance(window_open, datetime):
+            now_utc = datetime.now(timezone.utc)
+            if now_utc < window_open:
+                # Yesterday's breakout, candidate and order state are not shown for a session
+                # that has not opened yet. They are cleared when the new opening candle completes.
+                return "SESSION NOT STARTED YET - opens %s UTC" % window_open.astimezone(timezone.utc).strftime("%H:%M")
+            if now_utc > window_open + timedelta(minutes=self.ORB_WINDOW_MINUTES) and state_now not in ("PENDING", "CONFIRMED"):
+                if state_now in ("RETRY_AFTER", "FAILED"):
+                    return "SESSION WINDOW EXPIRED - the last order was refused by the broker"
                 return "SESSION WINDOW EXPIRED - no trade this session"
 
         if not isinstance(self.orb_strategy_engine.get_opening_range(session, symbol), dict):
@@ -679,6 +687,33 @@ class MarketScanner:
             raise ValueError(f"No approved ORB pip convention for {normalized}")
         return float(ORB_RETEST_TOLERANCE_PIPS) * pip_size
 
+    @staticmethod
+    def _orb_prepare_order_levels(side, stop, target, bid, ask, digits):
+        """Round the stop and target to the broker's price digits (both move outward, so the
+        stop is never tighter and the target is never closer), then check each is on the
+        correct side of the live price. A buy closes at the bid, a sell closes at the ask.
+        Returns (stop, target, problem). problem is None when the levels are valid."""
+        from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+
+        step = Decimal(1).scaleb(-int(digits))
+
+        def snap(value, mode):
+            return float(Decimal(repr(float(value))).quantize(step, rounding=mode))
+
+        if side == "buy":
+            stop_r, target_r = snap(stop, ROUND_FLOOR), snap(target, ROUND_CEILING)
+            if not stop_r < bid:
+                return stop_r, target_r, "STOP_NOT_BELOW_LIVE_BID"
+            if not target_r > ask:
+                return stop_r, target_r, "TARGET_NOT_ABOVE_LIVE_ASK"
+        else:
+            stop_r, target_r = snap(stop, ROUND_CEILING), snap(target, ROUND_FLOOR)
+            if not stop_r > ask:
+                return stop_r, target_r, "STOP_NOT_ABOVE_LIVE_ASK"
+            if not target_r < bid:
+                return stop_r, target_r, "TARGET_NOT_BELOW_LIVE_BID"
+        return stop_r, target_r, None
+
     async def _process_orb_candidate(self, session, symbol, candidate, quote):
         """Central ORB authorization -> shared executor. No Master SMC gate."""
         key = (str(session).upper(), str(symbol).upper())
@@ -782,6 +817,31 @@ class MarketScanner:
         if not callable(execute):
             logger.error("ORB execution blocked | ExnessOrderExecutor unavailable")
             return {"status": "ORB_EXECUTOR_UNAVAILABLE"}
+
+        # Prices must match the broker's own precision, and sit on the correct side of the live
+        # price. The digits come from the broker's instrument conditions.
+        digits = None
+        try:
+            connection = getattr(executor, "connection", None)
+            fetch_conditions = getattr(connection, "get_instrument_conditions", None)
+            if callable(fetch_conditions):
+                conditions = await self._invoke(fetch_conditions, symbol)
+                digits = int(conditions.get("point_digits"))
+        except Exception:
+            logger.warning("%s | ORB could not read the broker's price digits", symbol, exc_info=True)
+        if digits is not None:
+            stop, target, problem = self._orb_prepare_order_levels(
+                side, stop, target, quote["bid"], quote["ask"], digits)
+            if problem:
+                logger.warning(
+                    "%s | ORB ORDER NOT SENT | %s | Side=%s | SL=%s | TP=%s | Bid=%s | Ask=%s | Digits=%s",
+                    symbol, problem, side, stop, target, quote["bid"], quote["ask"], digits,
+                )
+                return {"status": "ORB_LEVELS_INVALID_FOR_LIVE_PRICE", "problem": problem}
+        logger.info(
+            "%s | ORB ORDER PAYLOAD | Session=%s | Side=%s | SL=%s | TP=%s | Bid=%s | Ask=%s | Spread=%s | Digits=%s",
+            symbol, session, side, stop, target, quote["bid"], quote["ask"], quote.get("spread"), digits,
+        )
 
         setup = {
             **candidate,
@@ -2820,6 +2880,11 @@ class MarketScanner:
                 await orb_trade_manager.apply_orb_monitor(symbol, m1_candles[:-1])
             except Exception:
                 logger.exception("%s | ORB trade monitor failed", symbol)
+            try:
+                # Learning: follow every signal to its target or stop, taken or not.
+                self.orb_strategy_engine.update_paper_trades(symbol, m1_candles[:-1])
+            except Exception:
+                logger.exception("%s | ORB paper tracking failed", symbol)
             market_data["orb_analysis"]["status"] = "CHECKED"
 
             # Run both strategies before preparing SMC evidence.
@@ -3061,6 +3126,8 @@ class MarketScanner:
                 item["market_data"]["orb_analysis"]["execution"][item["session"]] = {
                     "status": "ORB_SIGNAL_STALE_NOT_SUBMITTED",
                 }
+                self.orb_strategy_engine.paper_mark(
+                    item["session"], item["symbol"], item["candidate"].get("direction"), False, "SIGNAL_STALE")
                 continue
             fresh.append(item)
         if not fresh:
@@ -3077,6 +3144,7 @@ class MarketScanner:
                 "item": item,
                 "steps": int(item["candidate"].get("confirmed_steps", 0)),
                 "target_distance": float(item["candidate"].get("target_distance", float("inf"))),
+                "memory": float(item["candidate"].get("memory_expectancy") or 0.0),
             }
             for item in fresh
         ]
@@ -3097,11 +3165,14 @@ class MarketScanner:
                     cand.get("entry_price"), cand.get("stop_loss"), cand.get("take_profit"),
                     cand.get("confirmed_steps"),
                 )
-                item["market_data"]["orb_analysis"]["execution"][item["session"]] = (
-                    await self._process_orb_candidate(
-                        item["session"], item["symbol"], item["candidate"], item["quote"]
-                    )
+                executed = await self._process_orb_candidate(
+                    item["session"], item["symbol"], item["candidate"], item["quote"]
                 )
+                item["market_data"]["orb_analysis"]["execution"][item["session"]] = executed
+                status = str(executed.get("status", "")).upper() if isinstance(executed, dict) else ""
+                self.orb_strategy_engine.paper_mark(
+                    item["session"], item["symbol"], item["candidate"].get("direction"),
+                    status in ("SUBMITTED", "PENDING", "CONFIRMED"), status or "NO_RESULT")
             else:
                 logger.info(
                     "%s | ORB candidate not submitted | Steps=%s | No risk slot or lower rank",
@@ -3110,6 +3181,9 @@ class MarketScanner:
                 item["market_data"]["orb_analysis"]["execution"][item["session"]] = {
                     "status": "ORB_RANKED_OUT_NO_RISK_SLOT",
                 }
+                self.orb_strategy_engine.paper_mark(
+                    item["session"], item["symbol"], item["candidate"].get("direction"), False,
+                    "RANKED_OUT_NO_RISK_SLOT")
 
     async def scan_all(self):
 
