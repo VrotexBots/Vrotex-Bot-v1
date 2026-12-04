@@ -162,6 +162,11 @@ class CentralAuthorizationEngine:
         breakout_time = self._timestamp(breakout.get("detected_at"))
         if breakout_time is None:
             return reject("BREAKOUT_TIME_MISSING_OR_INVALID")
+        displacement = self._number(breakout.get("displacement"))
+        if displacement is None or displacement < 0.70 - 1e-9:
+            return reject("BREAKOUT_DISPLACEMENT_BELOW_70_PERCENT")
+        if breakout.get("fvg_required", True) and breakout.get("fvg_in_displacement") is not True:
+            return reject("BREAKOUT_DISPLACEMENT_LEFT_NO_FAIR_VALUE_GAP")
 
         # 2. Zone: inside the opening range, and listed on the breakout
         zone_low = self._number(candidate.get("zone_low"))
@@ -182,7 +187,8 @@ class CentralAuthorizationEngine:
             range_low = self._number(range_data.get("low"))
             if range_high is None or range_low is None or range_high <= range_low:
                 return reject("OPENING_RANGE_INVALID")
-            if zone_low < range_low - 1e-10 or zone_high > range_high + 1e-10:
+            # The zone may extend outside the range, but it must overlap it.
+            if zone_high < range_low - 1e-10 or zone_low > range_high + 1e-10:
                 return reject("ENTRY_ZONE_OUTSIDE_OPENING_RANGE")
 
         # 3. Retest: touches the zone, inside the retest window
