@@ -71,34 +71,49 @@ from orb_risk_integration import (
 # 2. TREND CHECK (100 EMA, 1-minute)
 #    The EMA 100 is calculated on completed 1-minute closes, using the
 #    candles before the range as well as after it.
-#    A breakout is only valid in the EMA direction:
-#      - Bullish breakout: the EMA is below price.
-#      - Bearish breakout: the EMA is above price.
-#    Trend exit: on every completed 1-minute candle after the breakout,
-#    and before the entry, a close back through the EMA against the
-#    trade cancels the setup. This is the state TREND_LOST.
+#    It sets the direction of a breakout: the two confirmation closes
+#    must be above the EMA for a bullish breakout and below it for a
+#    bearish one.
+#    Cancelling a setup before entry (ORB_TREND_EXIT_MODE):
+#      - ZONE_INVALIDATION (default): the setup is cancelled when a
+#        completed candle closes beyond the far edge of the zone, so
+#        the zone has failed (SETUP_INVALIDATED).
+#      - EMA_CROSS: the setup is cancelled when a close goes back
+#        through the EMA (TREND_LOST). After a big displacement the
+#        retest into the zone has to cross the lagging EMA, so this
+#        mode cancels good setups. It is kept as a switch.
+#    Whether the EMA was crossed before the entry is recorded on every
+#    setup, so the bot can learn whether such setups win or lose.
 #
 # 3. BREAKOUT (a real displacement)
-#    A breakout is a run of consecutive completed 1-minute candles that
-#    each close beyond the range, in the EMA direction (above the EMA
-#    for a bullish breakout, below it for a bearish one). The run needs
-#    at least two closes. A wick through the range does not count.
+#    A breakout starts with two consecutive completed 1-minute candles
+#    that both close beyond the range, in the EMA direction (above
+#    the EMA for a bullish breakout, below it for a bearish one). A
+#    wick through the range does not count.
+#    The run then continues for as long as candles keep closing beyond
+#    the range edge. Price often hugs the EMA during a displacement, so
+#    one close under the EMA does not cut the move short. The EMA
+#    confirms the direction. It does not have to confirm every candle.
 #    The displacement must be real:
 #      - Its wick reaches the Fibonacci -0.70 extension of the range.
 #        The range height is 100%. Bullish: range top + 70% of the
 #        range height. Bearish: range bottom - 70% of the range height.
 #        A move that stops short is a minor breakout and is ignored.
 #      - It leaves at least one fair value gap
-#        (ORB_REQUIRE_FVG_ON_BREAKOUT).
+#        (ORB_REQUIRE_FVG_ON_BREAKOUT). A displacement with no gap is
+#        recorded as NO_FVG. The journal also records whether an order
+#        block was present, so the miss can be reviewed.
 #    A run is one breakout, however long it continues. If price goes
 #    back inside the range and breaks out again, that is a new breakout.
 #    The breakout time is the time of the first candle of the run.
 #    If a breakout has no zone (step 4), the next breakout is checked.
-#    Fakeout: if an opposite breakout (a real displacement of its own)
-#    arrives before the first one has produced an entry, the first is a
-#    fakeout (FAKEOUT_REVERSED) and the bot works the new breakout. A
-#    new breakout in the same direction before an entry replaces the
-#    earlier one (SUPERSEDED).
+#    Fakeout and flip: if an opposite breakout (a real displacement of
+#    its own) arrives before the first one has produced an entry, the
+#    first is a fakeout (FAKEOUT_REVERSED) and the bot works the new
+#    breakout. Even when the first attempt never qualified (a minor
+#    breakout, or no gap), it is recorded as a failed attempt, and the
+#    reversal is recorded as coming after it. A new breakout in the same
+#    direction before an entry replaces the earlier one (SUPERSEDED).
 #
 # 4. ZONE (order block and fair value gap)
 #    A zone may extend outside the opening range, but it must overlap
@@ -206,13 +221,32 @@ from orb_risk_integration import (
 #    reaction. Equal steps: the setup with the nearest liquidity
 #    target wins.
 #
-# MARKET JOURNAL (memory)
-#    Every breakout is recorded with its direction, its displacement
-#    and what happened to it: SIGNAL, FAKEOUT_REVERSED, TREND_LOST,
-#    WINDOW_EXPIRED, NO_ZONE or SUPERSEDED. At the start of each
-#    session the bot logs how that instrument and session behaved over
-#    the previous 5 days (ORB MEMORY). The journal is for the bot's
-#    record and for you. It does not change the strategy rules.
+# LEARNING (the bot practises the same strategy and gets better at reading it)
+#    The strategy never changes by itself. These records only make the
+#    bot better at telling when the setup works.
+#    - Every breakout is journalled with its displacement and what
+#      happened: SIGNAL, FAKEOUT_REVERSED, SETUP_INVALIDATED,
+#      TREND_LOST, WINDOW_EXPIRED, NO_ZONE, NO_FVG, SMALL_BREAKOUT,
+#      SUPERSEDED. Flips are recorded on both attempts.
+#    - Every signal is followed candle by candle to its target or its
+#      stop (up to 24 hours), whether it was taken or not, with a reason
+#      for the result: breakout failed (closed back inside the range),
+#      trend lost (EMA cross), stopped without a structure break. After
+#      a stop, the bot keeps watching whether price still reached the
+#      target.
+#    - Every zone that price came back to also gets a practice entry on
+#      the first touch, never traded. Comparing it with the real
+#      reaction-candle entry shows over time whether waiting for the
+#      reaction helps (ORB COACH line).
+#    - Each setup carries market conditions: how wide the range is
+#      compared with normal, the displacement strength, the weekday,
+#      whether the EMA was crossed, and whether it followed a failed
+#      attempt. The bot looks for similar past setups first, and widens
+#      to the same instrument, session and zone when there are too few.
+#      With 8 or more examples that record breaks ties between equal
+#      setups. It never blocks or changes an entry.
+#    - At the start of each session the log shows ORB MEMORY (the last
+#      5 days) and ORB REVIEW (yesterday, in plain words).
 #
 # CENTRAL CHECK BEFORE ANY ORDER
 #    Every candidate passes the central authorization gate, which
@@ -236,6 +270,11 @@ ORB_PAPER_MAX_HOURS = 24
 ORB_MEMORY_MIN_SAMPLE = 8
 _orb_log = logging.getLogger("vrotex.orb_strategy")
 ORB_TREND_EXIT_CANCELS_SETUP = True
+# How a setup is cancelled before entry:
+#   ZONE_INVALIDATION: a close beyond the far edge of the zone (the zone failed). Default.
+#   EMA_CROSS: a close back through the EMA. After a big displacement the retest into the zone
+#              must cross the lagging EMA, so this mode cancels good setups.
+ORB_TREND_EXIT_MODE = "ZONE_INVALIDATION"
 ORB_ORDER_BLOCK_RULE = "EXTREME_PIVOT"
 ORB_BULLISH = "BULLISH"
 ORB_BEARISH = "BEARISH"
@@ -511,12 +550,16 @@ def _orb_aligned(c, e, direction, range_high, range_low):
     return c["close"] < range_low and c["close"] < e
 
 
+def _orb_beyond(c, direction, range_high, range_low):
+    return c["close"] > range_high if direction == ORB_BULLISH else c["close"] < range_low
+
+
 def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels):
     """Runs steps 3 to 9 over the completed candles. Returns a stage dict.
 
     Stages: WAITING_FOR_BREAKOUT, NO_FVG_IN_DISPLACEMENT, WAITING_FOR_ZONE,
-    WAITING_FOR_RETEST, WAITING_FOR_REACTION, TREND_LOST, WINDOW_EXPIRED,
-    FAKEOUT_REVERSED, SUPERSEDED, SIGNAL.
+    WAITING_FOR_RETEST, WAITING_FOR_REACTION, SETUP_INVALIDATED, TREND_LOST,
+    WINDOW_EXPIRED, FAKEOUT_REVERSED, SUPERSEDED, SIGNAL.
     Every result carries breakout_log: one entry per breakout attempt with its
     direction, displacement, outcome and the details behind that outcome.
     """
@@ -534,31 +577,33 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
     candles = history[start:]
     ema = ema_all[start:]
 
-    # A run is a stretch of consecutive closes beyond the range in the EMA direction.
+    # A run starts with two consecutive closes beyond the range in the EMA direction (the
+    # confirmation). It then continues for as long as candles keep closing beyond the range
+    # edge. The EMA decides the direction of the breakout, not every candle of the displacement:
+    # price often hugs the EMA during a displacement, and one close under it must not cut the
+    # run short and shrink the measured displacement.
     runs = []
     i = 0
-    while i < len(candles):
+    while i < len(candles) - 1:
         direction = None
-        if _orb_aligned(candles[i], ema[i], ORB_BULLISH, range_high, range_low):
-            direction = ORB_BULLISH
-        elif _orb_aligned(candles[i], ema[i], ORB_BEARISH, range_high, range_low):
-            direction = ORB_BEARISH
+        for d in (ORB_BULLISH, ORB_BEARISH):
+            if (_orb_aligned(candles[i], ema[i], d, range_high, range_low)
+                    and _orb_aligned(candles[i + 1], ema[i + 1], d, range_high, range_low)):
+                direction = d
+                break
         if direction is None:
             i += 1
             continue
-        j = i
-        while j + 1 < len(candles) and _orb_aligned(candles[j + 1], ema[j + 1], direction, range_high, range_low):
+        j = i + 1
+        while j + 1 < len(candles) and _orb_beyond(candles[j + 1], direction, range_high, range_low):
             j += 1
         runs.append((i, j, direction))
         i = j + 1
 
-    # A run is a breakout when it has at least two closes beyond the range, its wick reaches
-    # the -0.70 Fibonacci extension of the range height (70% beyond the edge), and the
-    # displacement leaves at least one fair value gap.
+    # A run is a breakout when its wick reaches the -0.70 Fibonacci extension of the range
+    # height (70% beyond the edge) and the displacement leaves at least one fair value gap.
     breakouts = []
     for first, last_c, direction in runs:
-        if last_c - first + 1 < 2:
-            continue
         span = range(first, last_c + 1)
         if direction == ORB_BULLISH:
             level = range_high + ORB_MIN_BREAKOUT_FRACTION * height
@@ -579,9 +624,21 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
         entry_log["detail"]["reach_time"] = candles[reach]["timestamp"].isoformat()
         if ORB_REQUIRE_FVG_ON_BREAKOUT and not gaps:
             entry_log["outcome"] = "NO_FVG"
+            ob_seen = _orb_order_block(candles, first, direction, range_low, range_high)
+            entry_log["detail"]["order_block"] = [ob_seen["low"], ob_seen["high"]] if ob_seen else None
             continue
         breakouts.append({"first": first, "reach": reach, "direction": direction,
                           "disp": frac, "gaps": gaps, "log": entry_log})
+
+    # A flip: an earlier attempt in one direction, then a real displacement the other way.
+    # It is recorded on both, so the bot learns from days where the first move was the trap.
+    for early in log:
+        for late in log:
+            if late["time"] > early["time"] and late["direction"] != early["direction"] \
+                    and late["detail"].get("reach_time"):
+                early["detail"]["reversed_by"] = [late["direction"], late["displacement"], late["time"]]
+                late["detail"]["after_failed_attempt"] = early["direction"]
+                break
 
     if not breakouts:
         if log and log[-1]["outcome"] == "NO_FVG":
@@ -612,6 +669,7 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
 
         deadline = bo_time + ORB_RETEST_WINDOW
         retested = False
+        ema_crossed = False
         outcome = {"stage": "WAITING_FOR_RETEST"}
         # The retest starts after the displacement has reached its extension. A retest has to
         # enter the zone, so the candle that forms the gap edge is not a retest.
@@ -622,15 +680,29 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
                 outcome = {"stage": "WINDOW_EXPIRED"}
                 break
             e = ema[j]
-            if ORB_TREND_EXIT_CANCELS_SETUP and e is not None:
-                if (direction == ORB_BULLISH and c["close"] < e) or (direction == ORB_BEARISH and c["close"] > e):
-                    outcome = {"stage": "TREND_LOST"}
+            crossed_now = e is not None and ((direction == ORB_BULLISH and c["close"] < e)
+                                             or (direction == ORB_BEARISH and c["close"] > e))
+            ema_crossed = ema_crossed or crossed_now
+            if ORB_TREND_EXIT_CANCELS_SETUP:
+                if ORB_TREND_EXIT_MODE == "EMA_CROSS":
+                    if crossed_now:
+                        outcome = {"stage": "TREND_LOST"}
+                        break
+                elif (direction == ORB_BULLISH and c["close"] < min(z["low"] for z in zones)) or \
+                        (direction == ORB_BEARISH and c["close"] > max(z["high"] for z in zones)):
+                    outcome = {"stage": "SETUP_INVALIDATED"}   # the zone failed
                     break
             touched = [z for z in zones if c["high"] > z["low"] and c["low"] < z["high"]]
             if not touched:
                 continue
             retested = True
             entry_log["detail"]["retested"] = True
+            if "touch" not in entry_log["detail"]:
+                z0 = touched[0]
+                entry_log["detail"]["touch"] = {
+                    "time": c["timestamp"].isoformat(), "zone": [z0["type"], z0["low"], z0["high"]],
+                    "minutes_after_breakout": int((c["timestamp"] - bo_time).total_seconds() // 60),
+                }
             kind = _orb_reaction(c, prev, direction)
             if kind:
                 zone = touched[0]
@@ -646,6 +718,7 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
                     break
                 target, source = _orb_target(entry, risk, direction, liquidity_levels)
                 entry_log["outcome"] = "SIGNAL"
+                entry_log["detail"]["ema_crossed"] = ema_crossed
                 return finish({
                     "stage": "SIGNAL",
                     "direction": direction,
@@ -659,6 +732,8 @@ def _orb_run(history, range_high, range_low, range_end, spread, liquidity_levels
                     "target_source": source,
                     "reaction_candle": c,
                     "reaction_kind": kind,
+                    "ema_crossed": ema_crossed,
+                    "after_failed_attempt": entry_log["detail"].get("after_failed_attempt"),
                     "entry_time": c["timestamp"],
                 })
             outcome = {"stage": "WAITING_FOR_REACTION"}
@@ -703,7 +778,62 @@ def _orb_paper_save(data):
         _orb_log.warning("ORB paper journal could not be saved", exc_info=True)
 
 
-def orb_paper_open(candidate, result, range_high, range_low):
+def orb_conditions(range_high, range_low, displacement, m5_rows, range_end, bo_time, minutes_to_retest=None,
+                   ema_crossed=False, after_failed_attempt=None):
+    """Market conditions around a setup, as simple labels. Used to find similar past setups."""
+    height = range_high - range_low
+    before = [r for r in m5_rows if r["timestamp"] < range_end - timedelta(minutes=5)][-100:]
+    sizes = sorted(r["high"] - r["low"] for r in before if r["high"] > r["low"])
+    if len(sizes) >= 10 and height > 0:
+        ratio = height / sizes[len(sizes) // 2]
+        regime = "WIDE" if ratio >= 1.5 else ("TIGHT" if ratio <= 0.7 else "NORMAL")
+    else:
+        regime = "UNKNOWN"
+    disp = float(displacement or 0.0)
+    bucket = "70-100" if disp < 1.0 else ("100-150" if disp < 1.5 else "150+")
+    return {
+        "range_regime": regime, "displacement_bucket": bucket,
+        "weekday": bo_time.astimezone(timezone.utc).strftime("%a"),
+        "minutes_to_retest": minutes_to_retest,
+        "ema_crossed_before_entry": bool(ema_crossed),
+        "after_failed_attempt": after_failed_attempt,
+    }
+
+
+def orb_paper_open_shadow(session, symbol, direction, touch, bo_time, displacement, spread,
+                          liquidity_levels, range_high, range_low, conditions):
+    """Practice track: what if the bot had entered on the first touch of the zone, without
+    waiting for the reaction candle? Followed to its target or stop. Never traded."""
+    kind, zlow, zhigh = touch["zone"]
+    bullish = direction == ORB_BULLISH
+    entry = zhigh if bullish else zlow                    # a limit order at the near edge of the zone
+    stop = (zlow - spread) if bullish else (zhigh + spread)
+    risk = (entry - stop) if bullish else (stop - entry)
+    if risk <= 0:
+        return None
+    target, source = _orb_target(entry, risk, direction, liquidity_levels)
+    touch_time = _orb_time(touch["time"])
+    pid = "|".join(["SHADOW", touch_time.astimezone(timezone.utc).date().isoformat(), session, symbol,
+                    direction, bo_time.isoformat()])
+    data = _orb_paper_load()
+    if pid in data:
+        return pid
+    data[pid] = {
+        "id": pid, "kind": "SHADOW_TOUCH", "date": touch_time.astimezone(timezone.utc).date().isoformat(),
+        "session": session, "symbol": symbol, "direction": direction, "zone_type": kind,
+        "reaction": None, "displacement": round(displacement or 0.0, 3),
+        "entry": entry, "stop": stop, "target": target, "risk": risk,
+        "reward_r": round(abs(target - entry) / risk, 3), "entry_time": touch["time"],
+        "range_high": range_high, "range_low": range_low, "conditions": conditions,
+        "taken": False, "not_taken_reason": "PRACTICE_ENTRY_ON_TOUCH", "status": "OPEN",
+        "resolved_time": None, "result_r": None, "mfe_r": 0.0, "mae_r": 0.0, "tags": [],
+        "watch_after_stop": False, "after_stop_target_hit": None,
+    }
+    _orb_paper_save(data)
+    return pid
+
+
+def orb_paper_open(candidate, result, range_high, range_low, conditions=None):
     """Start following a signal. Safe to call every scan: one record per breakout."""
     entry_time = result["entry_time"]
     pid = "|".join([
@@ -715,7 +845,8 @@ def orb_paper_open(candidate, result, range_high, range_low):
         return pid
     risk = abs(candidate["entry_price"] - candidate["stop_loss"])
     data[pid] = {
-        "id": pid, "date": entry_time.astimezone(timezone.utc).date().isoformat(),
+        "id": pid, "kind": "SIGNAL", "conditions": conditions or {},
+        "date": entry_time.astimezone(timezone.utc).date().isoformat(),
         "session": candidate["session"], "symbol": candidate["symbol"],
         "direction": candidate["direction"], "zone_type": candidate["zone_type"],
         "reaction": result.get("reaction_kind"), "displacement": round(result.get("displacement") or 0.0, 3),
@@ -842,26 +973,53 @@ def orb_paper_update(symbol, candles, now_utc):
     return events
 
 
-def orb_memory_lookup(symbol, session, zone_type):
-    """How similar past signals ended: same instrument, session and zone type."""
-    rows = [t for t in _orb_paper_load().values()
-            if t.get("symbol") == symbol and t.get("session") == session
-            and t.get("zone_type") == zone_type and t.get("status") in ("TP", "SL")
-            and t.get("result_r") is not None]
+def _orb_memory_stats(rows):
     wins = [t for t in rows if t["status"] == "TP"]
     reasons = {}
     for t in rows:
         if t["status"] == "SL":
             for tag in t.get("tags", []):
                 reasons[tag] = reasons.get(tag, 0) + 1
-    stop_hunts = sum(1 for t in rows if t["status"] == "SL" and t.get("after_stop_target_hit"))
     n = len(rows)
     return {
         "n": n, "wins": len(wins), "losses": n - len(wins),
         "avg_r": round(sum(t["result_r"] for t in rows) / n, 3) if n else 0.0,
-        "loss_reasons": reasons, "stop_hunts": stop_hunts,
+        "loss_reasons": reasons,
+        "stop_hunts": sum(1 for t in rows if t["status"] == "SL" and t.get("after_stop_target_hit")),
         "enough": n >= ORB_MEMORY_MIN_SAMPLE,
     }
+
+
+def orb_memory_lookup(symbol, session, zone_type, conditions=None):
+    """How similar past signals ended. Looks at the same conditions first (same range regime
+    and displacement strength); if there are too few of those, it widens to the same
+    instrument, session and zone type. Practice (what-if) entries are not counted here."""
+    rows = [t for t in _orb_paper_load().values()
+            if isinstance(t, dict) and t.get("kind", "SIGNAL") == "SIGNAL"
+            and t.get("symbol") == symbol and t.get("session") == session
+            and t.get("zone_type") == zone_type and t.get("status") in ("TP", "SL")
+            and t.get("result_r") is not None]
+    if conditions and conditions.get("range_regime") != "UNKNOWN":
+        similar = [t for t in rows
+                   if (t.get("conditions") or {}).get("range_regime") == conditions.get("range_regime")
+                   and (t.get("conditions") or {}).get("displacement_bucket") == conditions.get("displacement_bucket")]
+        stats = _orb_memory_stats(similar)
+        if stats["enough"]:
+            return {**stats, "scope": "similar conditions"}
+    return {**_orb_memory_stats(rows), "scope": "same instrument, session and zone"}
+
+
+def orb_touch_vs_reaction(symbol, session):
+    """Practice results: entering on the first touch of the zone versus waiting for the
+    reaction candle, over the setups both tracks have finished."""
+    data = [t for t in _orb_paper_load().values()
+            if isinstance(t, dict) and t.get("symbol") == symbol and t.get("session") == session
+            and t.get("status") in ("TP", "SL") and t.get("result_r") is not None]
+    out = {}
+    for label, kind in (("touch", "SHADOW_TOUCH"), ("reaction", "SIGNAL")):
+        rows = [t for t in data if t.get("kind", "SIGNAL") == kind]
+        out[label] = _orb_memory_stats(rows)
+    return out
 
 
 def orb_paper_review(session, symbol, now_utc, days=1):
@@ -870,7 +1028,7 @@ def orb_paper_review(session, symbol, now_utc, days=1):
     first = (today - timedelta(days=days)).isoformat()
     lines = []
     for t in sorted((v for v in _orb_paper_load().values() if isinstance(v, dict) and v.get("entry_time")),
-                    key=lambda x: x["entry_time"]):
+                    key=lambda x: (x.get("kind") == "SHADOW_TOUCH", x["entry_time"])):
         if t.get("symbol") != symbol or t.get("session") != session:
             continue
         if not (first <= t.get("date", "") < today.isoformat()):
@@ -884,9 +1042,10 @@ def orb_paper_review(session, symbol, now_utc, days=1):
         end = {"TP": "reached the target", "SL": "hit the stop", "EXPIRED": "did not finish in 24h",
                "OPEN": "still open"}.get(t["status"], t["status"])
         why = ", ".join(t.get("tags", [])) or "-"
+        label = "PRACTICE (entry on touch, never traded) " if t.get("kind") == "SHADOW_TOUCH" else ""
         lines.append(
-            "%s %s %s | %s | it %s (%s R) | %s" % (
-                t["direction"], t["zone_type"], t["entry_time"][11:16], took, end,
+            "%s%s %s %s | %s | it %s (%s R) | %s" % (
+                label, t["direction"], t["zone_type"], t["entry_time"][11:16], took, end,
                 t["result_r"] if t["result_r"] is not None else "?", why))
     return lines
 
@@ -923,13 +1082,23 @@ def orb_journal_record(session, symbol, breakout_log, now_utc):
         key = f"{day}|{session}|{symbol}|{item['time']}|{item['direction']}"
         entry = {"date": day, "session": session, "symbol": symbol, "time": item["time"],
                  "direction": item["direction"], "displacement": item["displacement"],
-                 "outcome": item["outcome"]}
+                 "outcome": item["outcome"], "detail": item.get("detail", {})}
         if data.get(key) != entry:
             data[key] = entry
             changed = True
+            notes = ""
+            det = item.get("detail") or {}
+            if det.get("reversed_by"):
+                rb = det["reversed_by"]
+                notes += " | FLIP: reversed by a %s displacement of %d%%" % (rb[0], int(round(rb[1] * 100)))
+            if det.get("after_failed_attempt"):
+                notes += " | FLIP: came after a failed %s attempt" % det["after_failed_attempt"]
+            if item["outcome"] == "NO_FVG":
+                ob = det.get("order_block")
+                notes += " | order block %s" % ("present at %.5g-%.5g" % tuple(ob) if ob else "not found")
             _orb_log.info(
-                "%s | ORB JOURNAL | Session=%s | %s | Displacement=%s%% | Outcome=%s",
-                symbol, session, item["direction"], int(round(item["displacement"] * 100)), item["outcome"],
+                "%s | ORB JOURNAL | Session=%s | %s | Displacement=%s%% | Outcome=%s%s",
+                symbol, session, item["direction"], int(round(item["displacement"] * 100)), item["outcome"], notes,
             )
     if changed:
         cutoff = (now_utc - timedelta(days=ORB_JOURNAL_KEEP_DAYS)).astimezone(timezone.utc).date().isoformat()
@@ -943,6 +1112,7 @@ ORB_OUTCOME_REASON = {
     "NO_FVG": "the displacement left no fair value gap, so it was not a real breakout",
     "NO_ZONE": "no order block or fair value gap overlapped the range",
     "TREND_LOST": "price closed back through the EMA before an entry",
+    "SETUP_INVALIDATED": "price closed beyond the far edge of the zone before an entry, so the zone failed",
     "WINDOW_EXPIRED": "price did not retest the zone within 60 minutes",
     "WAITING_FOR_RETEST": "price never came back to the zone before the session ended",
     "WAITING_FOR_REACTION": "price entered the zone but no engulfing or rejection candle formed",
@@ -962,8 +1132,17 @@ def orb_journal_review(session, symbol, now_utc, days=1):
         if not (first <= e.get("date", "") < today.isoformat()) or e.get("outcome") == "SIGNAL":
             continue
         reason = ORB_OUTCOME_REASON.get(e.get("outcome"), e.get("outcome"))
-        lines.append("%s breakout %s (reached %d%% of the range beyond the edge) | no trade: %s" % (
-            e.get("direction"), str(e.get("time", ""))[11:16], int(round(float(e.get("displacement", 0)) * 100)), reason))
+        det = e.get("detail") or {}
+        extra = ""
+        if det.get("reversed_by"):
+            extra += " | it was then reversed by a %s displacement of %d%%" % (
+                det["reversed_by"][0], int(round(det["reversed_by"][1] * 100)))
+        if det.get("after_failed_attempt"):
+            extra += " | it came after a failed %s attempt" % det["after_failed_attempt"]
+        if e.get("outcome") == "NO_FVG" and det.get("order_block"):
+            extra += " | an order block existed at %.5g-%.5g but the displacement has to leave a gap" % tuple(det["order_block"])
+        lines.append("%s breakout %s (reached %d%% of the range beyond the edge) | no trade: %s%s" % (
+            e.get("direction"), str(e.get("time", ""))[11:16], int(round(float(e.get("displacement", 0)) * 100)), reason, extra))
     return lines
 
 
@@ -983,7 +1162,7 @@ def orb_journal_summary(session, symbol, now_utc, days=5):
         "days": days,
         "breakouts": len(rows),
         "signals": count("SIGNAL"),
-        "fakeouts": count("FAKEOUT_REVERSED", "TREND_LOST"),
+        "fakeouts": count("FAKEOUT_REVERSED", "TREND_LOST", "SETUP_INVALIDATED"),
         "expired": count("WINDOW_EXPIRED"),
         "no_zone": count("NO_ZONE"),
     }
@@ -1258,6 +1437,27 @@ class ORBStrategyEngine:
 
         self._set_status(session, symbol, stage, {"direction": result.get("direction")})
 
+        # Practice: for every zone that price came back to, also follow the "enter on touch"
+        # variant. It shows over time whether waiting for the reaction candle helps. It is
+        # never traded and never changes the rules.
+        try:
+            m5_rows = _orb_rows(m5_candles)
+            for item in result.get("breakout_log", []):
+                touch = (item.get("detail") or {}).get("touch")
+                if not touch:
+                    continue
+                bo_t = _orb_time(item["time"])
+                orb_paper_open_shadow(
+                    session, symbol, item["direction"], touch, bo_t, item["displacement"],
+                    float(spread or 0.0), liquidity, range_high, range_low,
+                    orb_conditions(range_high, range_low, item["displacement"], m5_rows,
+                                   range_start + timedelta(minutes=5), bo_t, touch.get("minutes_after_breakout"),
+                                   ema_crossed=(item.get("detail") or {}).get("ema_crossed"),
+                                   after_failed_attempt=(item.get("detail") or {}).get("after_failed_attempt")),
+                )
+        except Exception:
+            _orb_log.warning("%s | ORB practice tracking failed", symbol, exc_info=True)
+
         # Market journal: what each breakout did today, and a short memory of recent days.
         try:
             memory_key = (now_utc.date().isoformat(), session, symbol)
@@ -1274,6 +1474,17 @@ class ORBStrategyEngine:
                 reviewed.add(memory_key)
                 for line in orb_paper_review(session, symbol, now_utc) + orb_journal_review(session, symbol, now_utc):
                     _orb_log.info("%s | ORB REVIEW | %s | yesterday: %s", symbol, session, line)
+            coached = self.__dict__.setdefault("_orb_coach_logged", set())
+            if memory_key not in coached:
+                coached.add(memory_key)
+                cmp_ = orb_touch_vs_reaction(symbol, session)
+                if cmp_["touch"]["n"] >= 5 and cmp_["reaction"]["n"] >= 3:
+                    _orb_log.info(
+                        "%s | ORB COACH | %s | waiting for the reaction candle: n=%s avg=%+.2fR (%s wins) | "
+                        "entering on touch (practice): n=%s avg=%+.2fR (%s wins)",
+                        symbol, session, cmp_["reaction"]["n"], cmp_["reaction"]["avg_r"], cmp_["reaction"]["wins"],
+                        cmp_["touch"]["n"], cmp_["touch"]["avg_r"], cmp_["touch"]["wins"],
+                    )
             orb_journal_record(session, symbol, result.get("breakout_log", []), now_utc)
         except Exception:
             _orb_log.warning("%s | ORB journal failed", symbol, exc_info=True)
@@ -1329,15 +1540,20 @@ class ORBStrategyEngine:
         # What similar past signals did. Informational, and a tie-breaker between equal
         # setups once there are enough examples. It never blocks or changes an entry.
         try:
-            mem = orb_memory_lookup(symbol, session, candidate["zone_type"])
+            conditions = orb_conditions(
+                range_high, range_low, result.get("displacement"), _orb_rows(m5_candles),
+                range_start + timedelta(minutes=5), result["breakout_time"],
+                ema_crossed=result.get("ema_crossed"), after_failed_attempt=result.get("after_failed_attempt"),
+            )
+            mem = orb_memory_lookup(symbol, session, candidate["zone_type"], conditions)
             candidate["memory_n"] = mem["n"]
             candidate["memory_expectancy"] = mem["avg_r"] if mem["enough"] else None
             if mem["enough"]:
                 top = max(mem["loss_reasons"], key=mem["loss_reasons"].get) if mem["loss_reasons"] else "none"
                 _orb_log.info(
-                    "%s | ORB MEMORY MATCH | %s %s | similar setups n=%s wins=%s losses=%s avg=%+.2fR | "
+                    "%s | ORB MEMORY MATCH | %s %s | %s | n=%s wins=%s losses=%s avg=%+.2fR | "
                     "most common loss reason=%s | stopped out then target reached=%s",
-                    symbol, session, candidate["zone_type"], mem["n"], mem["wins"], mem["losses"],
+                    symbol, session, candidate["zone_type"], mem["scope"], mem["n"], mem["wins"], mem["losses"],
                     mem["avg_r"], top, mem["stop_hunts"],
                 )
             else:
@@ -1345,7 +1561,7 @@ class ORBStrategyEngine:
                     "%s | ORB MEMORY MATCH | %s %s | only %s of %s examples so far, ranking unchanged",
                     symbol, session, candidate["zone_type"], mem["n"], ORB_MEMORY_MIN_SAMPLE,
                 )
-            orb_paper_open(candidate, result, range_high, range_low)
+            orb_paper_open(candidate, result, range_high, range_low, conditions)
         except Exception:
             _orb_log.warning("%s | ORB memory/paper tracking failed", symbol, exc_info=True)
 
@@ -1375,8 +1591,9 @@ class ORBStrategyEngine:
         for t, event in orb_paper_update(str(symbol).upper(), m1_candles, now_utc):
             if event == "RESOLVED":
                 _orb_log.info(
-                    "%s | ORB PAPER RESULT | %s | %s %s | %s | %+.2fR | MFE=%.2fR MAE=%.2fR | taken=%s%s | why: %s",
-                    t["symbol"], t["session"], t["direction"], t["zone_type"], t["status"], t["result_r"],
+                    "%s | ORB PAPER RESULT | %s | %s %s %s | %s | %+.2fR | MFE=%.2fR MAE=%.2fR | taken=%s%s | why: %s",
+                    t["symbol"], t["session"], "PRACTICE" if t.get("kind") == "SHADOW_TOUCH" else "SIGNAL",
+                    t["direction"], t["zone_type"], t["status"], t["result_r"],
                     t["mfe_r"], t["mae_r"], t["taken"],
                     "" if t["taken"] is not False else " (%s)" % t["not_taken_reason"], ", ".join(t["tags"]),
                 )
