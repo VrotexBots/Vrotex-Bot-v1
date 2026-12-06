@@ -568,12 +568,12 @@ class MarketScanner:
 
         breakout = self.orb_strategy_engine.get_breakout(session, symbol)
         if not isinstance(breakout, dict):
-            return "BREAKOUT NOT CONFIRMED YET - waiting for M1 candle close beyond opening range"
+            return "BREAKOUT NOT CONFIRMED YET - waiting for a real displacement: two closes beyond the range, wick to the -0.70 extension, with a fair value gap"
 
         direction = str(breakout.get("direction", "")).upper()
         candidate = self.orb_strategy_engine.get_entry_candidate(session, symbol, direction)
         if not isinstance(candidate, dict):
-            return "RETEST NOT CONFIRMED YET - waiting for M1 retest of broken range boundary"
+            return "RETEST NOT CONFIRMED YET - waiting for price to retest the order block or fair value gap"
 
         execution_state = self._orb_execution_states.get(key)
         if isinstance(execution_state, dict):
@@ -1003,6 +1003,40 @@ class MarketScanner:
     # STRATEGY INVOCATION
     # =====================================================
 
+    @staticmethod
+    def _smc_swing_points(candles, side, lookback=2):
+        """Confirmed swing points: (index, price). side is 'low' or 'high'."""
+        rows = []
+        for c in candles or []:
+            try:
+                rows.append((float(c["high"]), float(c["low"])))
+            except (KeyError, TypeError, ValueError):
+                rows.append(None)
+        points = []
+        for i in range(lookback, len(rows) - lookback):
+            if rows[i] is None:
+                continue
+            window = [r for r in rows[i - lookback:i + lookback + 1] if r is not None]
+            if side == "low" and rows[i][1] == min(r[1] for r in window):
+                points.append((i, rows[i][1]))
+            if side == "high" and rows[i][0] == max(r[0] for r in window):
+                points.append((i, rows[i][0]))
+        return points
+
+    @classmethod
+    def _smc_inducement_in_front(cls, candles, bias, price):
+        """The most recent swing that sits in front of price on the bias side: below price
+        for a bullish bias (a swing low to be swept), above price for a bearish bias."""
+        if not candles or price is None or bias not in ("BULLISH", "BEARISH"):
+            return None
+        side = "low" if bias == "BULLISH" else "high"
+        points = cls._smc_swing_points(candles, side)
+        if bias == "BULLISH":
+            in_front = [p for p in points if p[1] < price]
+        else:
+            in_front = [p for p in points if p[1] > price]
+        return in_front[-1][1] if in_front else None
+
     async def _run_pro_trend(self, market_data, symbol):
 
         engine = self.pro_trend_engine
@@ -1051,6 +1085,27 @@ class MarketScanner:
                 m1,
                 **kwargs,
             )
+
+            # The POI needs an inducement in front of price (the liquidity the market sweeps
+            # before it moves). The scanner supplies it from the candles, on the bias side.
+            bias = str((result.get("h1") or {}).get("bias", "")).upper() if isinstance(result, dict) else ""
+            if bias in ("BULLISH", "BEARISH"):
+                price_h1 = float(h1[-1]["close"])
+                price_m5 = float(m5[-1]["close"])
+                price_m1 = float(m1[-1]["close"])
+                inducement = {
+                    "h1_inducement_price": self._smc_inducement_in_front(h1, bias, price_h1),
+                    "m5_inducement_price": self._smc_inducement_in_front(m5, bias, price_m5),
+                    "m1_final_sweep_level": self._smc_inducement_in_front(m1, bias, price_m1),
+                }
+                if any(v is not None for v in inducement.values()):
+                    result = await self._invoke(
+                        method,
+                        h1,
+                        m5,
+                        m1,
+                        **{**kwargs, **inducement},
+                    )
 
             if not isinstance(result, dict):
                 raise RuntimeError(
