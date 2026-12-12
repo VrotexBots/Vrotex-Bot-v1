@@ -1904,8 +1904,14 @@ class MarketScanner:
 
                 if stage == "H1":
                     h1 = self._dict(result.get("h1"))
+                    failed = [
+                        str(c.get("name"))
+                        for c in self._list(h1.get("preflight"))
+                        if isinstance(c, dict) and not c.get("passed")
+                    ]
                     return "STAGE=H1 | H1 handover not satisfied | %s" % (
-                        h1.get("reason") or h1.get("waiting_for") or "waiting"
+                        ("failed: " + ", ".join(failed)) if failed
+                        else (h1.get("reason") or h1.get("waiting_for") or "no reason reported")
                     )
 
                 m5 = self._dict(result.get("m5"))
