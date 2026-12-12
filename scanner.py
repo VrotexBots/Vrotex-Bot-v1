@@ -1781,6 +1781,7 @@ class MarketScanner:
         symbol,
         market_data,
         current_price,
+        trade_plan=None,
     ):
 
         engine = self.risk_management_engine
@@ -1790,6 +1791,25 @@ class MarketScanner:
             return {
                 "available": False,
                 "status": "UNAVAILABLE",
+            }
+
+        # The risk manager validates a specific trade (entry, stop,
+        # target). Without a plan every check reads False, which means
+        # "nothing to check", not a failure. Report it as not scored.
+        trade_plan = self._dict(trade_plan)
+
+        if not trade_plan:
+
+            logger.info(
+                "%s | Risk validation skipped | NO_TRADE_PLAN",
+                symbol,
+            )
+
+            return {
+                "available": True,
+                "status": "NO_TRADE_PLAN",
+                "checks": {},
+                "category_scores": {},
             }
 
         method = None
@@ -1827,6 +1847,7 @@ class MarketScanner:
                 "symbol": symbol,
                 "market_data": market_data,
                 "current_price": current_price,
+                **trade_plan,
             },
         )
 
@@ -1869,6 +1890,276 @@ class MarketScanner:
                 "status": "ERROR",
                 "error": str(exc),
             }
+
+    def _pathway_wait_reason(self, kind, result):
+        """Short, factual reason a pathway has not reached entry."""
+
+        try:
+
+            result = self._dict(result)
+
+            if kind == "pro_trend":
+
+                stage = result.get("stage")
+
+                if stage == "H1":
+                    h1 = self._dict(result.get("h1"))
+                    return "STAGE=H1 | H1 handover not satisfied | %s" % (
+                        h1.get("reason") or h1.get("waiting_for") or "waiting"
+                    )
+
+                m5 = self._dict(result.get("m5"))
+
+                if stage == "M5":
+                    failed = [
+                        str(c.get("name"))
+                        for c in self._list(m5.get("preflight"))
+                        if isinstance(c, dict) and not c.get("passed")
+                    ]
+                    return "STAGE=M5 | %s" % (
+                        m5.get("waiting_for")
+                        or ("failed: " + ", ".join(failed) if failed else m5.get("reason") or "waiting")
+                    )
+
+                if stage == "M1":
+                    return "STAGE=M1 | %s" % result.get("next_action")
+
+                return "STAGE=%s" % stage
+
+            layers = self._dict(result.get("layers"))
+            parts = []
+
+            for name, layer in layers.items():
+                blockers = self._list(self._dict(layer).get("blockers"))
+                if blockers:
+                    parts.append("%s: %s" % (name, " / ".join(str(b) for b in blockers[:3])))
+
+            return " || ".join(parts) if parts else "no blockers reported"
+
+        except Exception:
+            return "unavailable"
+
+    # =====================================================
+    # SMC TRADE PLAN (per pathway)
+    # =====================================================
+
+    def _previous_day_levels(self, h1_candles):
+        """Previous UTC day's high and low from H1 candles, or (None, None)."""
+
+        by_day = {}
+
+        for candle in self._list(h1_candles):
+
+            if not isinstance(candle, dict):
+                continue
+
+            stamp = self._orb_candle_time(
+                candle.get("time", candle.get("timestamp"))
+            )
+            high = self._number(candle.get("high"))
+            low = self._number(candle.get("low"))
+
+            if stamp is None or high is None or low is None:
+                continue
+
+            day = stamp.date()
+            seen = by_day.get(day)
+
+            if seen is None:
+                by_day[day] = [high, low]
+            else:
+                seen[0] = max(seen[0], high)
+                seen[1] = min(seen[1], low)
+
+        days = sorted(by_day)
+
+        if len(days) < 2:
+            return None, None
+
+        previous = by_day[days[-2]]
+
+        return previous[0], previous[1]
+
+    def _build_trade_plan(self, kind, symbol, result, h1_candles):
+        """Entry, stop and target from a pathway's own output, or {}.
+
+        Entry and stop come only from what the strategy engine produced.
+        Target rule: previous-day high/low when it is at least 1:3,
+        otherwise 1:3 from entry. Nothing is invented when the engine
+        has not produced an entry and stop.
+        """
+
+        result = self._dict(result)
+        direction = None
+        entry = None
+        stop = None
+
+        if kind == "pro_trend":
+
+            m1 = self._dict(result.get("m1"))
+            bias = str(m1.get("bias", "")).upper()
+            zone = self._dict(m1.get("step_3_entry_zone"))
+            refs = self._dict(m1.get("step_4_execution_references"))
+
+            if bias in ("BULLISH", "BEARISH"):
+                direction = bias
+
+            entry = self._number(zone.get("entry_price_reference"))
+            stop = self._number(refs.get("stop_loss_reference"))
+
+        else:
+
+            layers = self._dict(result.get("layers"))
+
+            for name in (
+                "M5_COUNTER_TREND_TO_M1",
+                "H1_COUNTER_TREND_TO_M5",
+            ):
+
+                layer = self._dict(layers.get(name))
+                targets = self._dict(layer.get("risk_targets"))
+                layer_entry = self._number(targets.get("entry_price"))
+                layer_stop = self._number(targets.get("stop_loss"))
+                side = str(layer.get("direction", "")).upper()
+
+                if (
+                    layer_entry is not None
+                    and layer_stop is not None
+                    and side in ("LONG", "SHORT")
+                ):
+                    direction = "BULLISH" if side == "LONG" else "BEARISH"
+                    entry = layer_entry
+                    stop = layer_stop
+                    break
+
+        if direction is None or entry is None or stop is None:
+            return {}
+
+        if direction == "BULLISH" and not stop < entry:
+            return {}
+
+        if direction == "BEARISH" and not stop > entry:
+            return {}
+
+        distance = abs(entry - stop)
+
+        if distance <= 0:
+            return {}
+
+        prev_high, prev_low = self._previous_day_levels(h1_candles)
+
+        if direction == "BULLISH":
+            minimum = entry + 3 * distance
+            target = prev_high if (
+                prev_high is not None and prev_high >= minimum
+            ) else minimum
+            target_basis = (
+                "PREVIOUS_DAY_HIGH" if target != minimum else "RR_1_TO_3"
+            )
+        else:
+            minimum = entry - 3 * distance
+            target = prev_low if (
+                prev_low is not None and prev_low <= minimum
+            ) else minimum
+            target_basis = (
+                "PREVIOUS_DAY_LOW" if target != minimum else "RR_1_TO_3"
+            )
+
+        return {
+            "symbol": symbol,
+            "direction": direction,
+            "entry": entry,
+            "entry_price": entry,
+            "stop": stop,
+            "stop_loss": stop,
+            "target": target,
+            "take_profit": target,
+            "target_basis": target_basis,
+        }
+
+    async def _collect_pathway_risk(
+        self,
+        symbol,
+        market_data,
+        current_price,
+        strategy_results,
+    ):
+        """Risk-check each pathway on its own plan. No plan = not scored."""
+
+        output = {}
+        h1_candles = self._dict(market_data.get("H1")).get("candles")
+        quote = None
+        quote_loaded = False
+
+        for kind in ("pro_trend", "counter_trend"):
+
+            result = self._dict(
+                self._dict(strategy_results.get(kind)).get("result")
+            )
+
+            plan = self._build_trade_plan(
+                kind,
+                symbol,
+                result,
+                h1_candles,
+            ) if result else {}
+
+            if not plan:
+
+                output[kind] = {
+                    "available": True,
+                    "status": "NO_TRADE_PLAN",
+                    "checks": {},
+                    "category_scores": {},
+                }
+                continue
+
+            if not quote_loaded:
+                quote = await self._get_live_quote(symbol)
+                quote_loaded = True
+
+            if isinstance(quote, dict):
+                plan["spread"] = quote.get("spread")
+
+            risk_percent = getattr(
+                self.risk_management_engine,
+                "max_risk_percent",
+                None,
+            )
+
+            if risk_percent is not None:
+                plan["risk"] = risk_percent
+                plan["risk_percent"] = risk_percent
+
+            logger.info(
+                "%s | SMC %s trade plan | Direction=%s | Entry=%s | "
+                "Stop=%s | Target=%s (%s) | Spread=%s",
+                symbol,
+                kind.upper(),
+                plan["direction"],
+                plan["entry"],
+                plan["stop"],
+                plan["target"],
+                plan["target_basis"],
+                plan.get("spread"),
+            )
+
+            output[kind] = await self._collect_risk_checks(
+                symbol,
+                market_data,
+                current_price,
+                trade_plan=plan,
+            )
+
+            logger.info(
+                "%s | SMC %s risk validation | Status=%s | Checks=%s",
+                symbol,
+                kind.upper(),
+                output[kind].get("status"),
+                output[kind].get("checks"),
+            )
+
+        return output
 
     # =====================================================
     # CATEGORY SCORES
@@ -2195,11 +2486,24 @@ class MarketScanner:
             m5 = self._dict(layers.get("M5_COUNTER_TREND_TO_M1"))
             h1_checks = self._dict(h1.get("checks"))
             m5_checks = self._dict(m5.get("checks"))
+            # The engine writes the M5 CHoCH, range lock and selected POI into the
+            # H1_COUNTER_TREND_TO_M5 layer, not the M5_COUNTER_TREND_TO_M1 layer.
+            # Read those checks from the layer that produces them.
+            for _key in (
+                "m5_external_choch_against_h1",
+                "m5_body_close_beyond_external_line",
+                "m5_range_locked",
+                "m5_poi_selected_unmitigated_correct_location",
+                "m5_physical_poi_tap",
+            ):
+                if _key in h1_checks:
+                    m5_checks[_key] = h1_checks[_key]
+            h1_poi_block = self._dict(h1.get("poi"))
             h1_structure = self._dict(self._dict(h1.get("structure")).get("h1"))
             m5_structure = self._dict(self._dict(m5.get("structure")).get("m5"))
             h1_sweep = h1_structure.get("exhaustion_sweep")
             m5_sweep = m5_structure.get("exhaustion_sweep")
-            selected_poi = self._dict(self._dict(m5.get("poi")).get("selected"))
+            selected_poi = self._dict(h1_poi_block.get("selected"))
             h1_trend = str(h1_structure.get("trend", "")).upper()
             range_low = self._number(h1_structure.get("range_low"))
             range_high = self._number(h1_structure.get("range_high"))
@@ -2215,13 +2519,17 @@ class MarketScanner:
             ]
             poi_check_observed = "m5_poi_selected_unmitigated_correct_location" in m5_checks
             poi_criteria = [
-                ("valid_h1_or_m5_poi", 25, "selected" in self._dict(m5.get("poi")), bool(selected_poi)),
+                ("valid_h1_or_m5_poi", 25, "selected" in h1_poi_block, bool(selected_poi)),
                 ("clean_unmitigated_poi", 25, bool(selected_poi) and any(k in selected_poi for k in ("unmitigated", "clean", "mitigated")), (selected_poi.get("unmitigated") is True or selected_poi.get("clean") is True or selected_poi.get("mitigated") is False) and selected_poi.get("invalidated") is not True),
                 ("correct_premium_discount_location", 25, poi_check_observed, m5_checks.get("m5_poi_selected_unmitigated_correct_location") is True),
                 ("live_price_inside_selected_poi", 25, "m5_physical_poi_tap" in m5_checks, m5_checks.get("m5_physical_poi_tap") is True),
             ]
-            pool_observed = "weak" in h1_structure or "m5_inducement_price" in self._dict(m5.get("poi"))
-            pool_found = isinstance(h1_structure.get("weak"), dict) or self._number(self._dict(m5.get("poi")).get("m5_inducement_price")) is not None
+            pool_observed = "weak" in h1_structure or "m5_inducement_price" in self._dict(m5.get("poi")) or "inducement" in h1_poi_block
+            pool_found = (
+                isinstance(h1_structure.get("weak"), dict)
+                or self._number(self._dict(m5.get("poi")).get("m5_inducement_price")) is not None
+                or self._number(self._dict(h1_poi_block.get("inducement")).get("price")) is not None
+            )
             sweep_observed = "exhaustion_sweep" in h1_structure or "exhaustion_sweep" in m5_structure
             sweep_found = self._sweep_is_confirmed(h1_sweep) or self._sweep_is_confirmed(m5_sweep)
             close_inside = sweep_found
@@ -2294,6 +2602,10 @@ class MarketScanner:
         if fundamental_score is not None:
             scores["fundamentals"] = fundamental_score
 
+        # Each pathway is risk-checked on its own trade plan. No plan = not scored.
+        pathway_risk = self._dict(self._dict(risk_checks.get("by_pathway")).get(strategy_kind))
+        if pathway_risk:
+            risk_checks = pathway_risk
         raw_risk = self._dict(risk_checks.get("checks"))
         nested_risk = self._dict(raw_risk.get("checks"))
         if nested_risk:
@@ -2964,6 +3276,19 @@ class MarketScanner:
                 current_price,
             )
 
+            try:
+                risk_checks["by_pathway"] = await self._collect_pathway_risk(
+                    symbol,
+                    market_data,
+                    current_price,
+                    strategy_results,
+                )
+            except Exception:
+                logger.exception(
+                    "%s | Pathway risk check failed",
+                    symbol,
+                )
+
             evidence = self._build_evidence_package(
                 market_data,
                 current_price,
@@ -2994,7 +3319,7 @@ class MarketScanner:
                     pscores = self._dict(pathway.get("scores"))
                     pmissing = [c for c in self.CATEGORIES if c not in pscores]
                     logger.info(
-                        "%s | SMC %s | Status=%s | Score=%s/%s | Scores=%s | Missing=%s",
+                        "%s | SMC %s | Status=%s | Categories scored=%s/%s | Scores=%s | Missing=%s | Why=%s",
                         symbol,
                         kind.upper(),
                         pathway.get("status", "ANALYZED"),
@@ -3002,6 +3327,12 @@ class MarketScanner:
                         len(self.CATEGORIES),
                         {k: pscores[k] for k in pscores},
                         pmissing,
+                        self._pathway_wait_reason(
+                            kind,
+                            self._dict(
+                                self._dict(strategy_results.get(kind)).get("result")
+                            ),
+                        ),
                     )
             except Exception:
                 logger.debug("SMC pathway logging failed | %s", symbol, exc_info=True)
