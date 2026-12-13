@@ -1267,6 +1267,23 @@ class MarketScanner:
                         m1,
                     )
 
+            if isinstance(result, dict):
+                try:
+                    result = await self._counter_trend_second_pass(
+                        method,
+                        parameters,
+                        symbol,
+                        h1,
+                        m5,
+                        m1,
+                        result,
+                    )
+                except Exception:
+                    logger.exception(
+                        "%s | Counter-Trend second pass failed",
+                        symbol,
+                    )
+
             if not isinstance(result, dict):
                 raise RuntimeError(
                     "Invalid Counter-Trend response"
@@ -1295,6 +1312,237 @@ class MarketScanner:
                 "status": "COUNTER_TREND_ERROR",
                 "error": str(exc),
             }
+
+    def _counter_trend_inducement(self, m5, side, m5_layer, price):
+        """M5 inducement for the M5-to-M1 layer.
+
+        The inducement is the last minor M5 swing before the M5 weak
+        extreme, on the side the final push took out: a swing HIGH below
+        the weak high for a SHORT, a swing LOW above the weak low for a
+        LONG. It counts as swept when the weak extreme went beyond it and
+        price is now back on the original side of it.
+        Returns (level, swept)."""
+
+        weak = self._dict(
+            self._dict(
+                self._dict(m5_layer.get("structure")).get("m5")
+            ).get("weak")
+        )
+
+        weak_index = weak.get("index")
+        weak_price = self._number(weak.get("price"))
+
+        if weak_index is None or weak_price is None or price is None:
+            return None, False
+
+        weak_index = int(weak_index)
+
+        if side == "SHORT":
+            points = [
+                p for p in self._smc_swing_points(m5, "high")
+                if p[0] < weak_index and p[1] < weak_price
+            ]
+            if not points:
+                return None, False
+            level = points[-1][1]
+            return level, bool(weak_price > level and price < level)
+
+        points = [
+            p for p in self._smc_swing_points(m5, "low")
+            if p[0] < weak_index and p[1] > weak_price
+        ]
+        if not points:
+            return None, False
+        level = points[-1][1]
+        return level, bool(weak_price < level and price > level)
+
+    async def _counter_trend_second_pass(
+        self,
+        method,
+        parameters,
+        symbol,
+        h1,
+        m5,
+        m1,
+        first,
+    ):
+        """Feed Counter-Trend what it cannot find in candles.
+
+        1. Live price, so the POI tap can be seen as it happens.
+        2. The M5 POI and its tap come from the engine itself. Only then are
+           the five M1 entry models searched, and only inside that POI and
+           after the tap.
+        3. The M5 inducement, applied to the M5-to-M1 layer only."""
+
+        m5_method = getattr(
+            self.counter_trend_engine,
+            "analyze_m5_to_m1",
+            None,
+        )
+
+        extra = {}
+        quote = await self._get_live_quote(symbol)
+
+        if quote:
+            live_price = (quote["bid"] + quote["ask"]) / 2
+            extra["h1_live_price"] = live_price
+            extra["m5_live_price"] = live_price
+
+        live = extra.get("m5_live_price")
+
+        if not callable(m5_method):
+            return first
+
+        # Step 1: the M5 layer with the live price and no entry model yet.
+        layer0 = await self._invoke(
+            m5_method,
+            m5,
+            m1,
+            m5_live_price=live,
+        )
+
+        if not isinstance(layer0, dict):
+            return first
+
+        side = str(layer0.get("direction") or "").upper()
+        poi_info = self._dict(layer0.get("poi"))
+        poi = self._dict(poi_info.get("selected"))
+        tapped = bool(poi_info.get("tapped"))
+        invalidated = bool(poi_info.get("invalidated"))
+
+        logger.info(
+            "%s | COUNTER_TREND M5 POI | Side=%s | POI=%s | Tapped=%s | "
+            "Invalidated=%s",
+            symbol,
+            side,
+            (poi.get("low"), poi.get("high")) if poi else None,
+            tapped,
+            invalidated,
+        )
+
+        # Step 2: the five M1 entry models, inside the tapped POI only.
+        built = {}
+
+        if side in ("LONG", "SHORT") and poi and tapped and not invalidated:
+            try:
+                from m1_entry_models import find_m1_entry_model
+                built = find_m1_entry_model(
+                    m1,
+                    side,
+                    symbol,
+                    poi={"low": poi["low"], "high": poi["high"]},
+                    since_time=poi_info.get("tap_time"),
+                )
+            except Exception:
+                logger.exception(
+                    "%s | M1 entry model detection unavailable",
+                    symbol,
+                )
+
+            logger.info(
+                "%s | COUNTER_TREND M1 entry models | Side=%s | "
+                "Confirmed=%s | Reasons=%s",
+                symbol,
+                side,
+                built.get("confirmed_models"),
+                built.get("reasons"),
+            )
+
+        evidence = built.get("entry_model")
+
+        if evidence:
+            extra["entry_model_evidence"] = evidence
+
+        # Step 3: both layers again, with live price and the entry model.
+        result = first
+
+        accepts_any = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in parameters.values()
+        )
+
+        kwargs = {
+            "h1_candles": h1,
+            "m5_candles": m5,
+            "m1_candles": m1,
+            **extra,
+        }
+
+        if not accepts_any:
+            kwargs = {k: v for k, v in kwargs.items() if k in parameters}
+
+        second = await self._invoke(method, **kwargs)
+
+        if isinstance(second, dict):
+            result = second
+
+        result["m1_entry_models"] = {
+            "confirmed_models": built.get("confirmed_models"),
+            "reasons": built.get("reasons"),
+        }
+
+        # Step 4: M5 inducement, applied to the M5-to-M1 layer only.
+        if side in ("LONG", "SHORT"):
+
+            reference_price = live
+
+            if reference_price is None and m5:
+                reference_price = self._number(m5[-1].get("close"))
+
+            level, swept = self._counter_trend_inducement(
+                m5,
+                side,
+                layer0,
+                reference_price,
+            )
+
+            logger.info(
+                "%s | COUNTER_TREND M5 inducement | Side=%s | "
+                "Price=%s | Swept=%s",
+                symbol,
+                side,
+                level,
+                swept,
+            )
+
+            if level is not None:
+
+                layer = await self._invoke(
+                    m5_method,
+                    m5,
+                    m1,
+                    m5_live_price=live,
+                    entry_model_evidence=evidence,
+                    m5_inducement_price=level,
+                    m5_inducement_swept=swept,
+                )
+
+                if isinstance(layer, dict):
+
+                    result["layers"]["M5_COUNTER_TREND_TO_M1"] = layer
+
+                    h1_layer = self._dict(
+                        result["layers"].get("H1_COUNTER_TREND_TO_M5")
+                    )
+
+                    ready_layers = [
+                        name
+                        for name, item in (
+                            ("H1_COUNTER_TREND_TO_M5", h1_layer),
+                            ("M5_COUNTER_TREND_TO_M1", layer),
+                        )
+                        if item.get("trade_setup_ready")
+                    ]
+
+                    result["active_ready_layers"] = ready_layers
+                    result["trade_setup_ready"] = bool(ready_layers)
+                    result["status"] = (
+                        "SETUP_READY_FOR_EXECUTION_MODULE"
+                        if ready_layers
+                        else "NO_COUNTER_TREND_SETUP_READY"
+                    )
+
+        return result
 
     async def _run_strategies(self, market_data, symbol):
 
@@ -1999,6 +2247,8 @@ class MarketScanner:
         direction = None
         entry = None
         stop = None
+        engine_target = None
+        engine_basis = None
 
         if kind == "pro_trend":
 
@@ -2036,6 +2286,8 @@ class MarketScanner:
                     direction = "BULLISH" if side == "LONG" else "BEARISH"
                     entry = layer_entry
                     stop = layer_stop
+                    engine_target = self._number(targets.get("target_primary"))
+                    engine_basis = targets.get("target_primary_basis")
                     break
 
         if direction is None or entry is None or stop is None:
@@ -2051,6 +2303,24 @@ class MarketScanner:
 
         if distance <= 0:
             return {}
+
+        # Counter-Trend's own target: the 50% of the M5 range or the first
+        # opposing order block on the edge, whichever price meets first.
+        if engine_target is not None and (
+            (direction == "BULLISH" and engine_target > entry)
+            or (direction == "BEARISH" and engine_target < entry)
+        ):
+            return {
+                "symbol": symbol,
+                "direction": direction,
+                "entry": entry,
+                "entry_price": entry,
+                "stop": stop,
+                "stop_loss": stop,
+                "target": engine_target,
+                "take_profit": engine_target,
+                "target_basis": engine_basis,
+            }
 
         prev_high, prev_low = self._previous_day_levels(h1_candles)
 
