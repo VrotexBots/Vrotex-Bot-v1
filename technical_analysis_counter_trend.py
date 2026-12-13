@@ -5,7 +5,11 @@ Standalone analysis/evidence module. No broker orders or position management.
 
 Layers:
   1. H1 Counter-Trend -> M5 external CHoCH/POI -> existing M1 entry evidence.
-  2. M5 Counter-Trend -> existing M1 entry evidence.
+  2. M5 Counter-Trend -> M5 CHoCH POI (the order block that created the
+     CHoCH) -> price taps the POI -> ANY of the five M1 entry models, supplied
+     by the existing M1 entry-model engine and sitting inside that POI ->
+     limit entry, stop beyond the model's zone, target the 50% of the M5
+     range or the first opposing order block on the edge.
 
 The module deliberately does not import or modify Pro-Trend. It does not
 implement or replace M1 entry models. Live facts (live price, inducement sweep,
@@ -18,10 +22,12 @@ tick, spread, or tolerance is invented.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import math
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
+M1_FALLBACK_WINDOW = 60  # M1 candles searched after the POI tap when candle times cannot be aligned
 STRATEGY_NAME = "Technical Analysis Counter-Trend"
 ACCEPTED_ENTRY_MODELS = {
     "CHOCH_FVG", "SWEEP_ENGULFING", "BREAKER",
@@ -106,7 +112,7 @@ def _structure(candles, window):
                                "broken_level": broken["price"], "broken_swing": broken,
                                "strong": anchor})
     if not events:
-        return {"highs": highs, "lows": lows, "external": None}
+        return {"highs": highs, "lows": lows, "external": None, "events": events}
     # Latest confirmed body-close structure break defines the active leg.
     event = max(events, key=lambda x: x["bos_index"])
     start = event["bos_index"]
@@ -116,21 +122,21 @@ def _structure(candles, window):
             "index": max(range(start, len(candles)), key=lambda j: candles[j]["high"]),
             "price": max(candles[j]["high"] for j in range(start, len(candles)))}
         if event["strong"]["price"] >= weak["price"]:
-            return {"highs": highs, "lows": lows, "external": None}
+            return {"highs": highs, "lows": lows, "external": None, "events": events}
     else:
         later = [x for x in lows if x["index"] >= start]
         weak = min(later, key=lambda x: (x["price"], -x["index"])) if later else {
             "index": min(range(start, len(candles)), key=lambda j: candles[j]["low"]),
             "price": min(candles[j]["low"] for j in range(start, len(candles)))}
         if event["strong"]["price"] <= weak["price"]:
-            return {"highs": highs, "lows": lows, "external": None}
+            return {"highs": highs, "lows": lows, "external": None, "events": events}
     event["weak"] = dict(weak)
     event["range_low"] = min(event["strong"]["price"], weak["price"])
     event["range_high"] = max(event["strong"]["price"], weak["price"])
     event["equilibrium"] = (event["range_low"] + event["range_high"]) / 2
     event["range_start_index"] = event["strong"]["index"]
     event["weak_index"] = weak["index"]
-    return {"highs": highs, "lows": lows, "external": event}
+    return {"highs": highs, "lows": lows, "external": event, "events": events}
 
 
 def _location(price, low, high):
@@ -294,6 +300,98 @@ def _targets(direction, entry, target_poi, equilibrium, inducement):
     return result
 
 
+def _ts(value: Any) -> Optional[float]:
+    """Candle time as epoch seconds, or None when it cannot be read."""
+    try:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        if isinstance(value, (int, float)):
+            v = float(value)
+            return v / 1000.0 if v > 1e11 else v
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            v = float(text)
+            return v / 1000.0 if v > 1e11 else v
+        except ValueError:
+            pass
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _choch_poi(c5, side, break_index, weak_index):
+    """The M5 order block that created the CHoCH.
+
+    SHORT: find the top of the drop (highest high from the weak extreme to
+    the CHoCH candle), then take the last bullish candle at or before it.
+    LONG is the mirror (last bearish candle before the bottom of the rally).
+    The zone is that candle's high-to-low range."""
+    segment = [c for c in c5 if weak_index <= c["index"] <= break_index]
+    if not segment:
+        return None
+    if side == "SHORT":
+        origin = max(segment, key=lambda c: (c["high"], -c["index"]))["index"]
+        wanted = 1
+    else:
+        origin = min(segment, key=lambda c: (c["low"], -c["index"]))["index"]
+        wanted = -1
+    for i in range(origin, max(weak_index - 3, -1), -1):
+        if _body(c5[i]) == wanted:
+            c = c5[i]
+            return {"type": "OB", "direction": "BEARISH" if side == "SHORT" else "BULLISH",
+                    "low": c["low"], "high": c["high"],
+                    "midpoint": (c["low"] + c["high"]) / 2,
+                    "source_index": i, "time": c.get("time"),
+                    "created_choch_index": break_index}
+    return None
+
+
+def _edge_order_block(c5, side, ext):
+    """The opposing M5 order block at the edge of the external range.
+
+    SHORT targets a bullish (demand) order block at the strong low;
+    LONG targets a bearish (supply) order block at the strong high.
+    The reference exit is the edge of the zone price meets first."""
+    wanted = "BULLISH" if side == "SHORT" else "BEARISH"
+    strong_index = ext["strong"]["index"]
+    near = [z for z in _order_blocks(c5)
+            if z["direction"] == wanted and strong_index - 3 <= z["source_index"] <= strong_index + 1]
+    if not near:
+        return None
+    z = min(near, key=lambda z: (abs(z["source_index"] - strong_index), -z["source_index"]))
+    return {"zone_low": z["low"], "zone_high": z["high"],
+            "reference_exit": z["high"] if side == "SHORT" else z["low"],
+            "source_index": z["source_index"]}
+
+
+def _with_edge_targets(result, side, equilibrium, edge_ob):
+    """Add the counter-trend target: the 50% of the range or the first
+    opposing order block on the edge, whichever price meets first."""
+    entry = result.get("entry_price")
+    candidates = []
+    eq = _number(equilibrium)
+    if entry is not None:
+        if eq is not None and ((eq < entry) if side == "SHORT" else (eq > entry)):
+            candidates.append({"basis": "RANGE_50", "price": eq})
+        if edge_ob:
+            ref = edge_ob["reference_exit"]
+            if (ref < entry) if side == "SHORT" else (ref > entry):
+                candidates.append({"basis": "OPPOSING_ORDER_BLOCK_AT_EDGE", "price": ref})
+    candidates.sort(key=lambda x: abs(x["price"] - entry) if entry is not None else 0)
+    result["tp1_opposing_order_block"] = edge_ob
+    result["target_candidates"] = candidates
+    result["target_primary"] = candidates[0]["price"] if candidates else None
+    result["target_primary_basis"] = candidates[0]["basis"] if candidates else None
+    return result
+
+
 class TechnicalAnalysisCounterTrend:
     def __init__(self, swing_window: int = 2, equal_level_tolerance: float = 0.0):
         if not isinstance(swing_window, int) or swing_window < 1:
@@ -450,14 +548,38 @@ class TechnicalAnalysisCounterTrend:
                          m5_live_price=None, m5_h1_context_explosive=None,
                          m5_news_driven_expansion=None, m5_session_open_expansion=None,
                          entry_model_evidence=None, m5_pro_trend_target_poi=None,
-                         m5_inducement_price=None, m5_inducement_swept=None):
+                         m5_inducement_price=None, m5_inducement_swept=None,
+                         m5_poi_live_tap=None):
         out = _empty_layer("M5_COUNTER_TREND_TO_M1")
-        c5, h5, l5, ext = self._prepare(m5_candles)
+        c5 = normalize_candles(m5_candles)
+        st5 = _structure(c5, self.swing_window)
+        h5, l5, ext_now = st5["highs"], st5["lows"], st5["external"]
         c1, h1, l1, _ = self._prepare(m1_candles)
-        if not ext or len(c5) < 5 or len(c1) < 5:
+        if not ext_now or len(c5) < 5 or len(c1) < 5:
             out["blockers"].append("Insufficient confirmed M5/M1 structure or no active M5 external BOS.")
             out["checks"]["m5_external_range_confirmed"] = False
             return out
+
+        # The M5 CHoCH flips the engine's external direction the moment its
+        # candle closes. The counter-trend setup is read against the external
+        # leg that existed BEFORE that flip, so rebuild that leg.
+        ext, choch = ext_now, None
+        events = st5.get("events") or []
+        earlier = [e for e in events if e["direction"] != ext_now["direction"]]
+        if earlier:
+            last_earlier = max(earlier, key=lambda e: e["bos_index"])
+            later = [e for e in events if e["direction"] == ext_now["direction"]
+                     and e["bos_index"] > last_earlier["bos_index"]]
+            if later:
+                first = min(later, key=lambda e: e["bos_index"])
+                pre = _structure(c5[:first["bos_index"]], self.swing_window)["external"]
+                if pre and pre["direction"] != ext_now["direction"]:
+                    ext = pre
+                    choch = {"index": first["bos_index"],
+                             "close": c5[first["bos_index"]]["close"],
+                             "level": first["broken_level"],
+                             "broken_swing": first["broken_swing"]}
+        flipped = choch is not None
         trend = ext["direction"]
         side = "SHORT" if trend == "BULLISH" else "LONG"
         out["direction"] = side
@@ -466,11 +588,11 @@ class TechnicalAnalysisCounterTrend:
         if price is None:
             price, price_source = c5[-1]["close"], "last_completed_m5_close"
         loc = _location(price, ext["range_low"], ext["range_high"])
-        extreme = loc.get("deep_premium" if side == "SHORT" else "deep_discount", False)
         internal = _internal_swing(h5, l5, trend, ext["range_start_index"], ext["weak_index"])
-        internal_break = (_close_break(c5, internal["price"],
-                          "BELOW" if side == "SHORT" else "ABOVE", ext["weak_index"])
-                          if internal else None)
+        internal_break = choch if flipped else (
+            _close_break(c5, internal["price"],
+                         "BELOW" if side == "SHORT" else "ABOVE", ext["weak_index"])
+            if internal else None)
         pivots = h5 if side == "SHORT" else l5
         levels = [{"price": ext["weak"]["price"], "kind": "weak_extreme"}]
         for p in pivots:
@@ -495,10 +617,50 @@ class TechnicalAnalysisCounterTrend:
                      "BELOW" if side == "SHORT" else "ABOVE") if m1_line else None)
         displacement = _displacement(c1, side, m1_break["index"] if m1_break else len(c1))
         m1_trigger = bool(m1_break and displacement["detected"])
-        entry_ok, entry = _validate_entry(entry_model_evidence, side)
+        ext_entry_ok, ext_entry = _validate_entry(entry_model_evidence, side)
+
+        # --- M5 CHoCH order block (POI), tap, and the M1 entry model inside it -
+        poi = (_choch_poi(c5, side, internal_break["index"], ext["weak_index"])
+               if internal_break else None)
+        poi_half_ok = bool(poi and ((poi["midpoint"] > ext["equilibrium"]) if side == "SHORT"
+                                    else (poi["midpoint"] < ext["equilibrium"])))
+        tap_candle, tapped, invalidated = None, False, False
+        if poi:
+            brk = internal_break["index"]
+            tap_candle = next((x for x in c5 if x["index"] > brk
+                               and x["low"] <= poi["high"] and x["high"] >= poi["low"]), None)
+            live_tap = (m5_poi_live_tap is True or
+                        (m5_poi_live_tap is None and price_source == "caller_live_price"
+                         and poi["low"] <= price <= poi["high"]))
+            tapped = bool(tap_candle) or live_tap
+            invalidated = any(x["index"] > brk and
+                              ((x["close"] > poi["high"]) if side == "SHORT" else (x["close"] < poi["low"]))
+                              for x in c5)
+        poi_ready = bool(poi and poi_half_ok and tapped and not invalidated)
+        # Any of the five M1 entry models is accepted (CHOCH_FVG, SWEEP_ENGULFING,
+        # BREAKER, MSS_SWEEP_DISPLACEMENT, FLIP_S2D_D2S), but only after the M5
+        # POI has been tapped, and only when the entry sits inside that POI.
+        entry_ok, entry = ext_entry_ok, ext_entry
+        entry_price_now = _number(entry.get("entry_price")) if entry else None
+        entry_in_poi = bool(poi and entry_price_now is not None
+                            and poi["low"] <= entry_price_now <= poi["high"])
+        edge_ob = _edge_order_block(c5, side, ext)
+
+        # Once the M5 CHoCH has happened, the confirmed M1 entry model is the
+        # M1 trigger; before it, the original M1 CHoCH + displacement applies.
+        if flipped:
+            m1_trigger = bool(entry_ok)
+        # Premium/discount is judged where the entry sits when one exists (a
+        # limit order rests at the entry, not at the current price).
+        loc_entry = (_location(entry_price_now, ext["range_low"], ext["range_high"])
+                     if entry_ok and entry_price_now is not None else loc)
+        extreme = loc_entry.get("deep_premium" if side == "SHORT" else "deep_discount", False)
+
         out["structure"]["m5"] = {"trend": trend, "strong": ext["strong"], "weak": ext["weak"],
             "range_low": ext["range_low"], "range_high": ext["range_high"],
             "equilibrium_50": ext["equilibrium"], "location": loc, "location_source": price_source,
+            "location_at_entry": loc_entry if entry_ok else None,
+            "choch_flipped_external": flipped,
             "internal_exhaustion_swing": internal, "exhaustion_sweep": sweep,
             "internal_choch": internal_break, "continuation_invalidation": continuation}
         out["structure"]["m1"] = {"external_choch_line": m1_line, "external_choch": m1_break,
@@ -508,29 +670,48 @@ class TechnicalAnalysisCounterTrend:
             "m5_signal_b_internal_choch": bool(internal_break), "m5_exhaustion_confirmed": exhaustion,
             "m5_no_continuation_invalidation": not continuation,
             "h1_not_explosive_news_or_session_expansion": not explosive,
-            "m1_external_choch_body_close": bool(m1_break),
+            "m1_external_choch_body_close": bool(m1_break) or (flipped and entry_ok),
             "m1_displacement": displacement["detected"], "m1_entry_trigger_confirmed": m1_trigger,
+            "m5_choch_poi_selected": poi is not None,
+            "m5_poi_in_correct_half": poi_half_ok,
+            "m5_poi_tapped": tapped,
+            "m5_poi_not_invalidated": bool(poi) and not invalidated,
+            "m1_entry_inside_m5_poi": entry_in_poi,
             "existing_m1_entry_model_confirmed": entry_ok})
         if not extreme: out["blockers"].append("M5 price is not in the required deep extreme zone.")
         if not exhaustion: out["blockers"].append("No completed M5 Weak Extreme sweep or internal CHoCH.")
         if continuation: out["blockers"].append("M5 continuation body close invalidates Counter-Trend.")
         if explosive: out["blockers"].append("Explosive H1/news/session expansion blocks Counter-Trend.")
-        if not m1_break: out["blockers"].append("M1 external CHoCH body close is not confirmed.")
-        if not displacement["detected"]: out["blockers"].append("M1 displacement with same-direction FVG is not confirmed.")
-        if not entry_ok: out["blockers"].append("Existing M1 entry-model engine has not supplied a confirmed matching entry.")
+        if not flipped:
+            if not m1_break: out["blockers"].append("M1 external CHoCH body close is not confirmed.")
+            if not displacement["detected"]: out["blockers"].append("M1 displacement with same-direction FVG is not confirmed.")
+        if not poi: out["blockers"].append("No M5 CHoCH yet, so the order block that created it cannot be marked as the POI.")
+        elif not poi_half_ok: out["blockers"].append("M5 CHoCH POI is not in the required premium/discount half of the M5 range.")
+        elif invalidated: out["blockers"].append("M5 POI was invalidated by a body close beyond it.")
+        elif not tapped: out["blockers"].append("Price has not tapped the M5 CHoCH POI.")
+        if poi_ready and not entry_ok:
+            out["blockers"].append("No confirmed M1 entry model (any of the five) inside the tapped M5 POI.")
+        if poi_ready and entry_ok and not entry_in_poi:
+            out["blockers"].append("The confirmed M1 entry is not inside the M5 POI.")
         inducement = _number(m5_inducement_price)
         swept_idm = m5_inducement_swept is True
-        out["poi"] = {"m5_inducement_price": inducement, "m5_inducement_swept": swept_idm,
+        out["poi"] = {"selected": poi, "m5_choch": internal_break, "in_correct_half": poi_half_ok,
+                      "tapped": tapped, "tap_candle_index": tap_candle["index"] if tap_candle else None,
+                      "invalidated": invalidated,
+                      "tap_time": (tap_candle or c5[-1]).get("time") if poi else None,
+                      "m5_inducement_price": inducement, "m5_inducement_swept": swept_idm,
                       "m5_pro_trend_target_poi": dict(m5_pro_trend_target_poi)
                       if isinstance(m5_pro_trend_target_poi, Mapping) else None}
         out["checks"]["m5_inducement_swept"] = swept_idm
         if not swept_idm: out["blockers"].append("M5 inducement sweep is not confirmed.")
         if inducement is None: out["blockers"].append("M5 inducement price is unavailable for TP1.")
         out["entry_model"], out["entry_evidence"] = (entry.get("model") if entry else None), entry
-        out["risk_targets"] = _targets(side, entry, m5_pro_trend_target_poi,
-                                      ext["equilibrium"], inducement)
+        out["risk_targets"] = _with_edge_targets(
+            _targets(side, entry, m5_pro_trend_target_poi, ext["equilibrium"], inducement),
+            side, ext["equilibrium"], edge_ob)
         gates = all((extreme, exhaustion, not continuation, not explosive,
-                     m1_trigger, entry_ok, swept_idm, inducement is not None))
+                     m1_trigger, poi_ready, entry_ok, entry_in_poi, swept_idm,
+                     inducement is not None))
         out["trade_setup_ready"] = bool(gates)
         out["status"] = "SETUP_READY_FOR_EXECUTION_MODULE" if gates else "NOT_READY"
         out["checks"]["all_required_gates_pass"] = bool(gates)
@@ -543,7 +724,8 @@ class TechnicalAnalysisCounterTrend:
                 m5_inducement_swept=None, m5_poi_live_tap=None,
                 m5_h1_context_explosive=None, m5_news_driven_expansion=None,
                 m5_session_open_expansion=None, entry_model_evidence=None,
-                m5_pro_trend_target_poi=None, m5_inducement_price=None):
+                m5_pro_trend_target_poi=None, m5_inducement_price=None,
+                m5_layer_poi_live_tap=None):
         h1 = self.analyze_h1_to_m5(h1_candles, m5_candles,
             h1_live_price=h1_live_price, m5_live_price=m5_live_price,
             h1_explosive_momentum=h1_explosive_momentum,
@@ -561,7 +743,8 @@ class TechnicalAnalysisCounterTrend:
             entry_model_evidence=entry_model_evidence,
             m5_pro_trend_target_poi=m5_pro_trend_target_poi,
             m5_inducement_price=m5_inducement_price,
-            m5_inducement_swept=m5_inducement_swept)
+            m5_inducement_swept=m5_inducement_swept,
+            m5_poi_live_tap=m5_layer_poi_live_tap)
         ready = h1["trade_setup_ready"] or m5["trade_setup_ready"]
         return {"strategy": STRATEGY_NAME, "version": VERSION, "analysis_only": True,
                 "orders_placed": False,
