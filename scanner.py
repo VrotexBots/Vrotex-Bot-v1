@@ -66,6 +66,11 @@ class MarketScanner:
     # Each session gets one trade chance, within the first hour after opening.
     ORB_WINDOW_MINUTES = 60
 
+    # ORB trades the London and New York sessions only. SMC takes new
+    # entries only inside the trading hours below (UTC, end exclusive).
+    ORB_SESSIONS = ("LONDON", "NEW_YORK")
+    TRADING_HOURS_UTC = (8, 24)
+
     # ORB target must be at least this many times the stop distance (1:3).
     ORB_MIN_REWARD_RISK = 3.0
     SCAN_INTERVAL = 30
@@ -2139,6 +2144,12 @@ class MarketScanner:
                 "error": str(exc),
             }
 
+    def _within_trading_hours(self, now=None):
+        """True while new SMC entries are allowed (UTC)."""
+        now = now or datetime.now(timezone.utc)
+        start, end = self.TRADING_HOURS_UTC
+        return start <= now.hour < end
+
     def _pathway_wait_reason(self, kind, result):
         """Short, factual reason a pathway has not reached entry."""
 
@@ -3392,7 +3403,7 @@ class MarketScanner:
 
             # First capture only the exact completed M5 candle at each
             # configured session opening. Existing ranges are never changed.
-            for orb_session in ("ASIAN", "LONDON", "NEW_YORK"):
+            for orb_session in self.ORB_SESSIONS:
                 try:
                     session_window = self.orb_strategy_engine.get_session_status(orb_session, now=orb_now)
                     if not isinstance(session_window, dict):
@@ -3468,7 +3479,7 @@ class MarketScanner:
                 stamp = self._orb_candle_time(raw_m1.get("time", raw_m1.get("timestamp"))) if isinstance(raw_m1, dict) else None
                 if isinstance(stamp, datetime) and isinstance(raw_m1, dict):
                     completed_m1 = {**raw_m1, "timestamp": stamp}
-                    for orb_session in ("ASIAN", "LONDON", "NEW_YORK"):
+                    for orb_session in self.ORB_SESSIONS:
                         try:
                             opening_range = self.orb_strategy_engine.get_opening_range(orb_session, symbol)
                             if not isinstance(opening_range, dict):
@@ -3511,7 +3522,7 @@ class MarketScanner:
                             }
             try:
                 stage_parts = []
-                for orb_session in ("ASIAN", "LONDON", "NEW_YORK"):
+                for orb_session in self.ORB_SESSIONS:
                     stage_parts.append(
                         "%s: %s" % (orb_session, self._orb_stage_message(orb_session, symbol))
                     )
@@ -3655,6 +3666,14 @@ class MarketScanner:
             # Do not treat strategy readiness as SMC authorization.
             if not authorization:
                 a_plus = False
+
+            # New SMC entries only inside the trading hours. Analysis and
+            # learning keep running outside them.
+            if not self._within_trading_hours():
+                a_plus = False
+                authorization = False
+                if status == "A_PLUS_SETUP":
+                    status = "OUTSIDE_TRADING_HOURS"
 
             result = {
                 "symbol": symbol,
