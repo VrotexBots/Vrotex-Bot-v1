@@ -157,6 +157,13 @@ class MarketDataEngine:
                 f"Timeframe not configured: {timeframe}"
             )
 
+        # Only the strategy timeframes are collected. M30, H4 and D1 (and
+        # anything else) are disabled at this single choke point.
+        if timeframe not in self.REQUIRED_STRATEGY_TIMEFRAMES:
+            raise ValueError(
+                f"Timeframe disabled: {timeframe}"
+            )
+
         if (
             isinstance(count, bool)
             or not isinstance(count, int)
